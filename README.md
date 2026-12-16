@@ -22,3 +22,8 @@ Production-hardened **Streamable HTTP** MCP server suite for **fnOS / Linux NAS*
    python3 fnos-ops-mcp/tests/test_mcp_smoke.py
    python3 private-knowledge-mcp/tests/test_mcp_smoke.py
    ```
+
+## Documentation & Setup Guide
+
+* **GitHub Wiki**: [fnos-nas-mcp Wiki](https://github.com/deancyl/fnos-nas-mcp/wiki)
+* **In-Repo Docs**: [docs/](./docs/README.md)
