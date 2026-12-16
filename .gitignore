@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.bak*
+.env
+.env.*
+!.env.example
+.git-credentials
+.mcp_tasks/
+.mcp_checkpoints/
+.mcp_transfer_tmp/
+.kb_tmp/
+data/
+mcp_audit.log*

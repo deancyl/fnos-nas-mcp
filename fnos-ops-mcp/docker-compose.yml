@@ -1,0 +1,65 @@
+name: fnos-ops-mcp
+
+services:
+  docker-proxy:
+    container_name: gemini_docker_proxy
+    image: tecnativa/docker-socket-proxy:latest
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      INFO: 1
+      NETWORKS: 1
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_STOP: 1
+      ALLOW_RESTARTS: 1
+      EXEC: 0
+      VOLUMES: 0
+      SECRETS: 0
+      SWARM: 0
+      SYSTEM: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - mcp_internal
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    restart: unless-stopped
+
+  gemini-mcp:
+    container_name: fnos_ops_mcp
+    build: .
+    environment:
+      DOCKER_PROXY_URL: http://docker-proxy:2375
+      HOST_WORKSPACE_DIR: ${HOST_WORKSPACE_DIR:-/opt/fnos-nas-mcp/workspace}
+      PUBLIC_BASE_URL: ${PUBLIC_MCP_URL:-https://mcp.example.com}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:8765:8000"
+    volumes:
+      - ${HOST_WORKSPACE_DIR:-./workspace}:/workspace:rw
+      - /var/log:/host_logs/var_log:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: '2.0'
+        reservations:
+          memory: 256M
+    depends_on:
+      - docker-proxy
+    networks:
+      - mcp_internal
+    restart: unless-stopped
+
+networks:
+  mcp_internal:
+    driver: bridge

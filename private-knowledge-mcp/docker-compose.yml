@@ -1,0 +1,28 @@
+name: private-knowledge-mcp
+
+services:
+  private-knowledge:
+    container_name: private_knowledge_mcp
+    build: .
+    environment:
+      TZ: Asia/Shanghai
+      KNOWLEDGE_DIR: /knowledge
+      AUDIT_LOG: /data/kb_audit.log
+      PUBLIC_BASE_URL: ${PUBLIC_RAG_URL:-https://rag.example.com}
+    ports:
+      - "127.0.0.1:8766:8000"
+    volumes:
+      - ${KNOWLEDGE_DIR:-./knowledge}:/knowledge:rw
+      - ${PK_DATA_DIR:-./data}:/data:rw
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '1.0'
+        reservations:
+          memory: 64M
+    restart: unless-stopped
