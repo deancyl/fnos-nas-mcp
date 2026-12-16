@@ -14,6 +14,7 @@ import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
 from docx import Document as DocxDocument
@@ -50,8 +51,17 @@ TEXT_LIKE_EXTS = {
 _AUDIT_LOCK = threading.Lock()
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 
+KB_INSTRUCTIONS = (
+    "Token-saving rules: "
+    "1) Start with kb_list(depth=1) or subpath; avoid deep root scans. "
+    "2) For >10KB files, call kb_outline first then kb_read by line/page range. "
+    "3) Use kb_read_batch for 2+ files. "
+    "4) Pass subpath to kb_search; use kb_create_transfer_url for large/binary files."
+)
+
 mcp = FastMCP(
     "PrivateKnowledge",
+    instructions=KB_INSTRUCTIONS,
     host="0.0.0.0",
     port=8000,
     stateless_http=True,
@@ -192,27 +202,24 @@ def _extract_pdf_pages(path: Path) -> List[Tuple[int, str]]:
 
 @mcp.resource("kb://overview")
 def kb_overview() -> str:
-    """个人知识库概览、目录分类与问答规范。"""
-    files = []
-    dirs = []
-    for p in KNOWLEDGE_DIR.rglob("*"):
-        if any(part in IGNORE_DIRS for part in p.relative_to(KNOWLEDGE_DIR).parts):
-            continue
-        if p.is_dir():
-            dirs.append(_rel(p))
-        elif p.is_file():
-            files.append(p)
-    top_dirs = sorted([d for d in dirs if "/" not in d])[:20]
+    """个人知识库实时一级概览与使用规范。"""
+    top_dirs = []
+    top_files = 0
+    try:
+        with os.scandir(KNOWLEDGE_DIR) as it:
+            for e in it:
+                if e.name.startswith(".") or e.name.startswith("~$") or e.name in IGNORE_DIRS:
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    top_dirs.append(e.name)
+                elif e.is_file(follow_symlinks=False):
+                    top_files += 1
+    except OSError:
+        pass
     return (
-        "# PrivateKnowledge 个人知识库概览\n"
-        f"- 根目录: /knowledge (共 {len(files)} 个文件)\n"
-        f"- 一级分类目录: {', '.join(top_dirs) or '(根目录)'}\n"
-        "- 支持格式: Markdown(.md), TXT, PDF(.pdf), Word(.docx), Excel(.xlsx), JSON/CSV/代码文件\n"
-        "- 使用原则:\n"
-        "  1. 回答用户问题前，先用 kb_search / kb_list 检索相关文档，再用 kb_outline / kb_read 精读原文。\n"
-        "  2. 回答时明确引用知识库中的文件路径与章节/页码。\n"
-        "  3. 当用户要求沉淀或更新知识时，使用 kb_append / kb_edit / kb_write 写回知识库。\n"
-        "  4. 遇到大文件或二进制文件(.pdf/.docx/.xlsx/归档)时，先调 kb_file_stat 查看体积，再用 kb_read_chunk / kb_write_chunk 分片传输，或调用 kb_create_transfer_url 生成带外 HTTP 断点续传直传/直下链接。\n"
+        "# PrivateKnowledge 知识库实时概览\n"
+        f"- 一级目录 ({len(top_dirs)}): {', '.join(sorted(top_dirs)) or '(无)'}；根目录文件: {top_files}\n"
+        f"- 调用规范: {KB_INSTRUCTIONS}\n"
     )
 
 
@@ -229,9 +236,42 @@ def knowledge_qa(question: str) -> str:
     )
 
 
+NOISY_LEAF_NAMES = {"node_modules", ".venv", "venv", "__pycache__", "site-packages", "dist", "build"}
+
+
+def _inspect_dir_quick(dp: Path) -> Tuple[int, int, int]:
+    """O(direct children) fast non-recursive scan: (subdirs, files, direct_file_bytes)."""
+    subdirs = 0
+    files = 0
+    fbytes = 0
+    try:
+        with os.scandir(dp) as it:
+            for e in it:
+                if e.name.startswith(".") or e.name.startswith("~$") or e.name in IGNORE_DIRS:
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        subdirs += 1
+                    elif e.is_file(follow_symlinks=False):
+                        files += 1
+                        fbytes += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return subdirs, files, fbytes
+
+
 @mcp.tool(annotations=READ_ONLY)
-def kb_list(subpath: str = ".", depth: int = 1, pattern: str = "", sort_by: str = "mtime", limit: int = 60) -> str:
-    """List KB directory (depth 1-4, sort 'mtime'|'name')."""
+def kb_list(
+    subpath: str = ".",
+    depth: int = 1,
+    pattern: str = "",
+    sort_by: str = "mtime",
+    limit: int = 60,
+    dirs_only: bool = False,
+) -> str:
+    """List KB directory (depth 1-4, sort 'mtime'|'name', dirs_only skips files). Collapses huge leaf dirs."""
     depth = max(1, min(depth, 4))
     limit = max(1, min(int(limit), 150))
     try:
@@ -240,33 +280,53 @@ def kb_list(subpath: str = ".", depth: int = 1, pattern: str = "", sort_by: str 
             return f"Path not found: {subpath}"
         if base.is_file():
             st = base.stat()
-            mtime = datetime.fromtimestamp(st.st_mtime).strftime("%m-%d %H:%M")
+            mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
             return f"{_rel(base)} | {_human_size(st.st_size)} | {mtime}"
 
         items: List[Tuple[float, str, str]] = []
         pat_low = pattern.strip().lower()
-        base_parts = len(base.parts)
 
-        for root, dirs, files in os.walk(base):
-            dirs[:] = sorted([d for d in dirs if d not in IGNORE_DIRS and not d.startswith(".")])
-            cur = Path(root)
-            rel_depth = len(cur.parts) - base_parts
-            if rel_depth >= depth:
-                dirs[:] = []
-            for d in dirs:
-                dp = cur / d
-                if pat_low and pat_low not in d.lower():
+        def _walk_dir(cur: Path, cur_depth: int) -> None:
+            entries = []
+            try:
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except OSError:
+                return
+
+            entries.sort(key=lambda e: e.name.lower())
+            for e in entries:
+                if e.name.startswith(".") or e.name.startswith("~$") or e.name in IGNORE_DIRS:
                     continue
-                items.append((dp.stat().st_mtime, _rel(dp), f"D {_rel(dp)}/"))
-            for fn in sorted(files):
-                if fn.startswith("."):
+                ep = Path(e.path)
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
                     continue
-                fp = cur / fn
-                if pat_low and pat_low not in fn.lower():
-                    continue
-                st = fp.stat()
                 mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
-                items.append((st.st_mtime, _rel(fp), f"F {_rel(fp)} ({_human_size(st.st_size)}, {mtime})"))
+                if e.is_dir(follow_symlinks=False):
+                    subdirs, files, fbytes = _inspect_dir_quick(ep)
+                    collapsed = False
+                    if cur_depth < depth and not pat_low:
+                        is_noisy = ep.name in NOISY_LEAF_NAMES or ep.name.endswith("_extracted")
+                        if (subdirs == 0 and files > 20) or (is_noisy and (subdirs + files) > 10):
+                            collapsed = True
+
+                    if not pat_low or pat_low in e.name.lower():
+                        if collapsed:
+                            label = f"D {_rel(ep)}/ ({files} files, {_human_size(fbytes)}, {mtime}, collapsed)"
+                        else:
+                            label = f"D {_rel(ep)}/ ({subdirs + files} items, {mtime})"
+                        items.append((st.st_mtime, _rel(ep), label))
+
+                    if cur_depth < depth and not collapsed:
+                        _walk_dir(ep, cur_depth + 1)
+                elif not dirs_only and e.is_file(follow_symlinks=False):
+                    if pat_low and pat_low not in e.name.lower():
+                        continue
+                    items.append((st.st_mtime, _rel(ep), f"F {_rel(ep)} ({_human_size(st.st_size)}, {mtime})"))
+
+        _walk_dir(base, 1)
 
         if sort_by == "mtime":
             items.sort(key=lambda x: (-x[0], x[1]))
@@ -279,121 +339,189 @@ def kb_list(subpath: str = ".", depth: int = 1, pattern: str = "", sort_by: str 
         lines = [x[2] for x in items[:limit]]
         if len(items) > limit:
             lines.append(f"... (+{len(items) - limit} more; pass limit or subpath)")
-        return "\n".join(lines)
+        out = "\n".join(lines)
+        return out[:8000] + ("\n... (truncated at 8000 chars)" if len(out) > 8000 else "")
     except Exception as e:
         return f"Error listing knowledge dir: {e}"
 
 
+def _collect_office_files(base: Path) -> List[Path]:
+    office_files: List[Path] = []
+    if base.is_file():
+        if base.suffix.lower() in OFFICE_EXTS and base.stat().st_size <= MAX_SEARCH_OFFICE_BYTES:
+            office_files.append(base)
+        return office_files
+    for cur_root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
+        for fn in files:
+            if fn.startswith("~$"):
+                continue
+            fp = Path(cur_root) / fn
+            if fp.suffix.lower() in OFFICE_EXTS:
+                try:
+                    if fp.stat().st_size <= MAX_SEARCH_OFFICE_BYTES:
+                        office_files.append(fp)
+                except OSError:
+                    pass
+    return office_files
+
+
+def _kb_search_single(
+    q: str,
+    base: Path,
+    subpath: str,
+    regex: bool,
+    case_sensitive: bool,
+    max_results: int,
+    per_file: int,
+    office_files: Optional[List[Path]] = None,
+) -> Tuple[List[str], bool]:
+    hits: List[str] = []
+    rg_cmd = ["rg", "-n", "--no-heading", "--threads", "4", "--max-count", str(per_file), "--max-filesize", "5M", "--glob", "!~$*", "--glob", "!**/~$*"]
+    if not case_sensitive:
+        rg_cmd.append("-i")
+    if not regex:
+        rg_cmd.append("-F")
+    for ig in IGNORE_DIRS:
+        rg_cmd.extend(["--glob", f"!{ig}/**", "--glob", f"!**/{ig}/**"])
+    for ext in OFFICE_EXTS:
+        rg_cmd.extend(["--glob", f"!*{ext}"])
+    for bg in SKIP_BINARY_GLOBS:
+        rg_cmd.extend(["--glob", f"!{bg}"])
+    rg_cmd.extend([q, str(base)])
+
+    rg_timed_out = False
+    try:
+        proc = subprocess.run(rg_cmd, capture_output=True, text=True, timeout=45)
+        rg_out = proc.stdout or ""
+    except subprocess.TimeoutExpired as te:
+        rg_timed_out = True
+        rg_out = (te.stdout or b"").decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else (te.stdout or "")
+
+    if rg_out:
+        for ln in rg_out.splitlines():
+            rel_line = ln.replace(str(KNOWLEDGE_DIR) + "/", "", 1)
+            hits.append(rel_line[:160])
+            if len(hits) >= max_results:
+                break
+
+    if len(hits) < max_results:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        pat = re.compile(q if regex else re.escape(q), flags)
+        files_to_scan = office_files if office_files is not None else _collect_office_files(base)
+        for fp in files_to_scan:
+            if len(hits) >= max_results:
+                break
+            ext = fp.suffix.lower()
+            rel_p = _rel(fp)
+            f_hits = 0
+            try:
+                if ext == ".pdf":
+                    for pg, txt in _extract_pdf_pages(fp):
+                        for ln in txt.splitlines():
+                            if pat.search(ln):
+                                hits.append(f"{rel_p}:p{pg}: {ln.strip()[:150]}")
+                                f_hits += 1
+                                if len(hits) >= max_results or f_hits >= per_file:
+                                    break
+                        if len(hits) >= max_results or f_hits >= per_file:
+                            break
+                elif ext == ".docx":
+                    for li, ln in enumerate(_extract_docx_lines(fp), 1):
+                        if pat.search(ln):
+                            hits.append(f"{rel_p}:L{li}: {ln.strip()[:150]}")
+                            f_hits += 1
+                            if len(hits) >= max_results or f_hits >= per_file:
+                                break
+                elif ext == ".xlsx":
+                    for li, ln in enumerate(_extract_xlsx_lines(fp), 1):
+                        if pat.search(ln):
+                            hits.append(f"{rel_p}:L{li}: {ln.strip()[:150]}")
+                            f_hits += 1
+                            if len(hits) >= max_results or f_hits >= per_file:
+                                break
+            except Exception:
+                continue
+    return hits, rg_timed_out
+
+
 @mcp.tool(annotations=READ_ONLY)
 def kb_search(
-    query: str,
+    query: str = "",
     subpath: str = ".",
     regex: bool = False,
     case_sensitive: bool = False,
     max_results: int = 15,
+    per_file: int = 3,
+    queries: Optional[List[str]] = None,
 ) -> str:
-    """Full-text/regex search across text, code, PDF, DOCX, XLSX."""
-    q = (query or "").strip()
-    if not q:
-        return "Error: query cannot be empty."
+    """Full-text/regex search (single query or batch queries[]) across text, code, PDF, DOCX, XLSX."""
+    q_list: List[str] = []
+    if queries:
+        for item in queries[:5]:
+            s = str(item or "").strip()
+            if s and s not in q_list:
+                q_list.append(s)
+    if not q_list:
+        q = (query or "").strip()
+        if q:
+            q_list.append(q)
+    if not q_list:
+        return "Error: provide 'query' or 'queries'."
+
     max_results = max(1, min(max_results, 40))
+    per_file = max(1, min(int(per_file), 10))
 
     try:
         base = _safe_path(subpath)
         if not base.exists():
             return f"Path not found: {subpath}"
 
-        hits: List[str] = []
-
-        # 1. Fast ripgrep search for text files
-        rg_cmd = ["rg", "-n", "--no-heading", "--threads", "4", "--max-count", "5", "--max-filesize", "5M"]
-        if not case_sensitive:
-            rg_cmd.append("-i")
-        if not regex:
-            rg_cmd.append("-F")
-        for ig in IGNORE_DIRS:
-            rg_cmd.extend(["--glob", f"!{ig}/**", "--glob", f"!**/{ig}/**"])
-        for ext in OFFICE_EXTS:
-            rg_cmd.extend(["--glob", f"!*{ext}"])
-        for bg in SKIP_BINARY_GLOBS:
-            rg_cmd.extend(["--glob", f"!{bg}"])
-        rg_cmd.extend([q, str(base)])
-
-        rg_timed_out = False
-        try:
-            proc = subprocess.run(rg_cmd, capture_output=True, text=True, timeout=45)
-            rg_out = proc.stdout or ""
-        except subprocess.TimeoutExpired as te:
-            rg_timed_out = True
-            rg_out = (te.stdout or b"").decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else (te.stdout or "")
-
-        if rg_out:
-            for ln in rg_out.splitlines():
-                rel_line = ln.replace(str(KNOWLEDGE_DIR) + "/", "", 1)
-                hits.append(rel_line[:160])
-                if len(hits) >= max_results:
-                    break
-
-        # 2. Search PDF / DOCX / XLSX if room remains
-        if len(hits) < max_results:
-            flags = 0 if case_sensitive else re.IGNORECASE
-            pat = re.compile(q if regex else re.escape(q), flags)
-            office_files: List[Path] = []
-            if base.is_file():
-                if base.suffix.lower() in OFFICE_EXTS and base.stat().st_size <= MAX_SEARCH_OFFICE_BYTES:
-                    office_files.append(base)
-            else:
-                for cur_root, dirs, files in os.walk(base):
-                    dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
-                    for fn in files:
-                        p = Path(cur_root) / fn
-                        if p.suffix.lower() in OFFICE_EXTS:
-                            try:
-                                if p.stat().st_size <= MAX_SEARCH_OFFICE_BYTES:
-                                    office_files.append(p)
-                            except OSError:
-                                pass
-            for fp in office_files:
-                if len(hits) >= max_results:
-                    break
-                ext = fp.suffix.lower()
-                rel_p = _rel(fp)
-                try:
-                    if ext == ".pdf":
-                        for pg, txt in _extract_pdf_pages(fp):
-                            for ln in txt.splitlines():
-                                if pat.search(ln):
-                                    hits.append(f"{rel_p}:p{pg}: {ln.strip()[:150]}")
-                                    if len(hits) >= max_results:
-                                        break
-                            if len(hits) >= max_results:
-                                break
-                    elif ext == ".docx":
-                        for li, ln in enumerate(_extract_docx_lines(fp), 1):
-                            if pat.search(ln):
-                                hits.append(f"{rel_p}:L{li}: {ln.strip()[:150]}")
-                                if len(hits) >= max_results:
-                                    break
-                    elif ext == ".xlsx":
-                        for li, ln in enumerate(_extract_xlsx_lines(fp), 1):
-                            if pat.search(ln):
-                                hits.append(f"{rel_p}:L{li}: {ln.strip()[:240]}")
-                                if len(hits) >= max_results:
-                                    break
-                except Exception:
-                    continue
-
-        _audit("kb_search", f"query={q[:60]}, hits={len(hits)}")
-        if not hits:
+        if len(q_list) == 1:
+            q = q_list[0]
+            hits, rg_timed_out = _kb_search_single(q, base, subpath, regex, case_sensitive, max_results, per_file)
+            _audit("kb_search", f"query={q[:60]}, hits={len(hits)}")
+            if not hits:
+                if rg_timed_out:
+                    return f"Search timed out across '{subpath}' (large file tree); please narrow down 'subpath' (e.g. 'docs')."
+                return f"No matches found for '{q}' in '{subpath}'."
             if rg_timed_out:
-                return f"Search timed out across '{subpath}' (large file tree); please narrow down 'subpath' (e.g. 'docs')."
-            return f"No matches found for '{q}' in '{subpath}'."
-        if rg_timed_out:
-            hits.append("... (partial results: ripgrep timed out; pass a narrower 'subpath' for complete results)")
-        res = "\n".join(hits)
-        if len(res) > 5000:
-            return res[:5000] + "\n... (truncated at 5000 chars; narrow subpath or query)"
-        return res
+                hits.append("... (partial results: ripgrep timed out; pass a narrower 'subpath' for complete results)")
+            res = "\n".join(hits)
+            if len(res) > 5000:
+                return res[:5000] + "\n... (truncated at 5000 chars; narrow subpath or query)"
+            return res
+
+        office_files = _collect_office_files(base)
+        per_q_max = max(3, max_results // len(q_list))
+        with ThreadPoolExecutor(max_workers=min(4, len(q_list))) as pool:
+            results = list(
+                pool.map(
+                    lambda q_item: _kb_search_single(
+                        q_item, base, subpath, regex, case_sensitive, per_q_max, per_file, office_files=office_files
+                    ),
+                    q_list,
+                )
+            )
+
+        blocks: List[str] = []
+        total_hits = 0
+        for q_item, (q_hits, timed_out) in zip(q_list, results):
+            total_hits += len(q_hits)
+            header = f"=== Query: {q_item} ({len(q_hits)} hits) ==="
+            if not q_hits:
+                blocks.append(f"{header}\n(no matches{' - timed out' if timed_out else ''})")
+            else:
+                body = "\n".join(q_hits)
+                if timed_out:
+                    body += "\n... (partial: timed out)"
+                blocks.append(f"{header}\n{body}")
+
+        _audit("kb_search", f"batch={len(q_list)}, total_hits={total_hits}")
+        out = "\n\n".join(blocks)
+        if len(out) > 6000:
+            return out[:6000] + "\n... (truncated at 6000 chars)"
+        return out
     except Exception as e:
         return f"Search error: {e}"
 
@@ -406,11 +534,12 @@ def kb_outline(path: str) -> str:
         if not fp.is_file():
             return f"File not found: {path}"
         ext = fp.suffix.lower()
+        sz_h = _human_size(fp.stat().st_size)
         _audit("kb_outline", f"path={_rel(fp)}")
 
         if ext == ".pdf":
             pages = _extract_pdf_pages(fp)
-            out = [f"PDF: {_rel(fp)} ({len(pages)} pages)"]
+            out = [f"PDF: {_rel(fp)} ({sz_h}, {len(pages)} pages)"]
             for pg, txt in pages[:40]:
                 first = next((ln.strip() for ln in txt.splitlines() if ln.strip()), "(empty)")
                 out.append(f"p{pg}: {first[:70]}")
@@ -421,16 +550,17 @@ def kb_outline(path: str) -> str:
         if ext == ".docx":
             lines = _extract_docx_lines(fp)
             headings = [f"L{i}: {ln[:100]}" for i, ln in enumerate(lines, 1) if ln.startswith("#") or ln.startswith("[Table")]
-            return (f"DOCX: {_rel(fp)} ({len(lines)} lines)\n" + ("\n".join(headings[:80]) or "(no headings)"))[:5000]
+            return (f"DOCX: {_rel(fp)} ({sz_h}, {len(lines)} lines)\n" + ("\n".join(headings[:80]) or "(no headings)"))[:5000]
 
         if ext == ".xlsx":
             lines = _extract_xlsx_lines(fp)
             sheets = [f"L{i}: {ln[:100]}" for i, ln in enumerate(lines, 1) if ln.startswith("## Sheet:")]
-            return (f"XLSX: {_rel(fp)} ({len(lines)} lines)\n" + "\n".join(sheets[:80]))[:5000]
+            return (f"XLSX: {_rel(fp)} ({sz_h}, {len(lines)} lines)\n" + "\n".join(sheets[:80]))[:5000]
 
         headings: List[str] = []
         preview: List[str] = []
         total_lines = 0
+        capped = False
         with fp.open("r", encoding="utf-8", errors="replace") as f:
             for i, raw_ln in enumerate(f, 1):
                 total_lines = i
@@ -440,10 +570,12 @@ def kb_outline(path: str) -> str:
                 if len(headings) < 80 and re.match(r"^\s{0,3}#{1,6}\s+\S", ln):
                     headings.append(f"L{i}: {ln.strip()[:100]}")
                 if i >= 20000:
+                    capped = True
                     break
+        ln_desc = f"{total_lines}+" if capped else str(total_lines)
         if headings:
-            return (f"File: {_rel(fp)} ({total_lines}+ lines)\n" + "\n".join(headings))[:5000]
-        return (f"File: {_rel(fp)} ({total_lines} lines, no headings)\n" + "\n".join(preview))[:5000]
+            return (f"File: {_rel(fp)} ({sz_h}, {ln_desc} lines)\n" + "\n".join(headings))[:5000]
+        return (f"File: {_rel(fp)} ({sz_h}, {ln_desc} lines, no headings)\n" + "\n".join(preview))[:5000]
     except Exception as e:
         return f"Outline error: {e}"
 

@@ -17,7 +17,11 @@ import urllib.parse
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+import ipaddress
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from mcp.server.fastmcp import FastMCP, Image
@@ -40,16 +44,22 @@ PROTECTED_ROOT_FILES = {
     "mcp_audit.log.1",
     ".git-credentials",
     ".mcp_tasks",
+    ".mcp_checkpoints",
 }
+CHECKPOINTS_DIR = WORKSPACE_DIR / ".mcp_checkpoints"
+MAX_CHECKPOINTS = 50
+MAX_CHECKPOINT_FILE_BYTES = 5 * 1024 * 1024
+_CHECKPOINTS_LOCK = threading.Lock()
 
 SENSITIVE_RELATIVE_PREFIXES = (
     "colab-bridge/data/tokens",
     "colab-bridge/data/pending_auth.json",
     ".git-credentials",
     ".mcp_tasks/.transfer_secret",
+    ".mcp_checkpoints",
 )
 
-TREE_IGNORE_DIRS = {".venv", "node_modules", "__pycache__", ".git", ".cache", ".mcp_tasks", ".mcp_transfer_tmp", "tokens"}
+TREE_IGNORE_DIRS = {".venv", "node_modules", "__pycache__", ".git", ".cache", ".mcp_tasks", ".mcp_transfer_tmp", ".mcp_checkpoints", "tokens"}
 TMP_STAGING_DIR = WORKSPACE_DIR / ".mcp_transfer_tmp"
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://mcp.example.com")
 LOCAL_BASE_URL = os.environ.get("LOCAL_BASE_URL", "http://127.0.0.1:8765")
@@ -89,8 +99,18 @@ TASK_ID_RE = re.compile(r"^[a-f0-9]{8}$")
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
 
+FNOS_INSTRUCTIONS = (
+    "Tips: 1) Pass queries[] to workspace_search for parallel multi-term search; "
+    "2) Edits auto-snapshot to .mcp_checkpoints & rollback if verify_cmd fails; "
+    "3) Use workspace_fs for mkdir/move/copy/delete; "
+    "4) Use workspace_git for status/diff/log/blame/commit/restore, github_repo_create to create repo, "
+    "github_repo_publish to push (never shell git push), github_release_* for Releases; "
+    "5) Use probe_sandbox_http(url=...) for read-only HTTP/HTML fetch."
+)
+
 mcp = FastMCP(
     "fnos-t440p-ops",
+    instructions=FNOS_INSTRUCTIONS,
     host="0.0.0.0",
     port=8000,
     stateless_http=True,
@@ -165,9 +185,62 @@ def _safe_workspace_path(rel_path: str, allow_protected: bool = False, allow_sen
     if not allow_protected and (
         (target.parent == WORKSPACE_DIR and target.name in PROTECTED_ROOT_FILES)
         or rel_posix.startswith(".mcp_tasks")
+        or rel_posix.startswith(".mcp_checkpoints")
     ):
         raise ValueError(f"Access denied: '{target.name}' is a protected MCP infrastructure path")
     return target
+
+
+def _handle_readonly_remove(func, path, _exc_info):
+    try:
+        os.chmod(path, 0o700)
+        func(path)
+    except Exception:
+        pass
+
+
+def _save_checkpoint(target: Path, action: str) -> Optional[Path]:
+    """Save a pre-modification snapshot under .mcp_checkpoints (rolling max 50)."""
+    if not target.exists():
+        return None
+    try:
+        if target.is_file() and target.stat().st_size > MAX_CHECKPOINT_FILE_BYTES:
+            return None
+        with _CHECKPOINTS_LOCK:
+            CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            tag = f"{ts}_{secrets.token_hex(3)}_{action}_{target.name[:40]}"
+            dest = CHECKPOINTS_DIR / tag
+            if target.is_dir():
+                shutil.copytree(target, dest, symlinks=True, ignore=shutil.ignore_patterns(".git", "node_modules", ".venv", "__pycache__"))
+            else:
+                shutil.copy2(target, dest)
+            # Prune oldest beyond MAX_CHECKPOINTS
+            entries = sorted(CHECKPOINTS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+            for old_entry in entries[MAX_CHECKPOINTS:]:
+                try:
+                    if old_entry.is_dir():
+                        shutil.rmtree(old_entry, onerror=_handle_readonly_remove)
+                    else:
+                        old_entry.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return dest
+    except Exception:
+        return None
+
+
+def _restore_checkpoint(ckpt: Optional[Path], target: Path) -> bool:
+    if ckpt is None or not ckpt.exists():
+        return False
+    try:
+        if ckpt.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ckpt, target)
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def _sandbox_env(use_proxy: bool = True) -> Dict[str, str]:
@@ -180,6 +253,7 @@ def _sandbox_env(use_proxy: bool = True) -> Dict[str, str]:
         "NPM_CONFIG_CACHE": "/workspace/.cache/npm",
         "PIP_CACHE_DIR": "/workspace/.cache/pip",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "GIT_TERMINAL_PROMPT": "0",
         "NO_PROXY": "localhost,127.0.0.1,docker-proxy,sandbox_minimax_webui",
         "no_proxy": "localhost,127.0.0.1,docker-proxy,sandbox_minimax_webui",
     }
@@ -357,7 +431,7 @@ def get_agent_context() -> str:
         "  3. Always verify edits: py_compile + node --check + unittest before finishing.\n"
         "  4. Use workspace_outline before reading large files; use workspace_multi_edit(..., verify_cmd=...) to batch edits and checks.\n"
         "  5. Use manage_sandbox_container(..., verify_port=8788) to restart and verify WebUI in one call.\n"
-        "  6. Use github_release_list / github_release_create / github_release_upload_asset for GitHub Releases (never read .git-credentials).\n"
+        "  6. Use github_repo_create to create owned GitHub repos, github_repo_publish for git add/commit/tag/push (never read .git-credentials or run git push via shell), and github_release_list / github_release_create / github_release_upload_asset for GitHub Releases.\n"
         "  7. For large or binary files, use workspace_file_stat / workspace_read_chunk / workspace_write_chunk, workspace_create_transfer_url (HTTP Range + chunked upload), or workspace_fetch_url (direct server-side resume download).\n"
     )
 
@@ -374,7 +448,7 @@ def fnos_agent(task_goal: str) -> str:
         "3. 执行命令用 workspace_run（默认等待 12 秒，超时会自动无感转后台返回 task_id；长日志用 get_task_status 增量读取）。\n"
         "4. 若重启沙箱服务（如 sandbox_minimax_webui），直接在 manage_sandbox_container 传入 verify_port=8788 一次完成重启+日志+HTTP探活。\n"
         "5. 涉及联网超时先调 proxy_list_and_test('Google') 查延迟，必要时 proxy_switch_node 切换低延迟节点（仅动 Google 组不影响整机网络）。\n"
-        "6. 需要发布版本或上传构建产物时，使用 github_release_create / github_release_list / github_release_upload_asset，支持直接从 project_dir 自动识别仓库并上传 /workspace 附件。\n"
+        "6. 需要新建本人 GitHub 仓库并绑定远程时，直接调用 github_repo_create；提交代码、打标签或推送调用 github_repo_publish（安全托管凭证、自动防泄漏与敏感文件过滤）；发布 Release 或上传产物用 github_release_create / github_release_list / github_release_upload_asset。\n"
         "7. 传输大文件或二进制文件时，优先使用 workspace_file_stat + workspace_read_chunk / workspace_write_chunk 分片传输，或用 workspace_create_transfer_url 生成带外 HTTP 断点续传直传/直下链接，或用 workspace_fetch_url 直接在服务端拉取远端大文件。"
     )
 
@@ -600,20 +674,34 @@ def workspace_list(rel_path: str = ".", depth: int = 1) -> str:
         return f"Error: {e}"
 
 
+_OUTLINE_CACHE_LOCK = threading.Lock()
+_OUTLINE_CACHE: "OrderedDict[tuple, str]" = OrderedDict()
+_OUTLINE_CACHE_MAX = 24
+
+
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 def workspace_outline(rel_path: str) -> str:
     """
-    快速提取代码文件骨架（类、函数、路由、关键定义及行号范围），先看结构再按行读取，大幅节省 Token。
+    快速提取代码文件骨架（类、函数、路由、关键定义及行号范围），带基于 mtime+size 的 LRU 缓存，大幅节省 Token。
     """
     try:
         target = _safe_workspace_path(rel_path, allow_protected=True)
         if not target.is_file():
             return "File not found"
-        src = target.read_text(encoding="utf-8", errors="replace")
-        lines = src.splitlines()
+        st = target.stat()
+        ckey = (str(target), st.st_mtime_ns, st.st_size)
+        with _OUTLINE_CACHE_LOCK:
+            cached = _OUTLINE_CACHE.get(ckey)
+            if cached is not None:
+                _OUTLINE_CACHE.move_to_end(ckey)
+                _audit("workspace_outline", f"{rel_path} (cached)")
+                return cached
+
+        src_txt = target.read_text(encoding="utf-8", errors="replace")
+        lines = src_txt.splitlines()
         out = [f"File: {rel_path} ({len(lines)} lines)"]
         if target.suffix == ".py":
-            tree = ast.parse(src, filename=str(target))
+            tree = ast.parse(src_txt, filename=str(target))
             for node in ast.walk(tree):
                 if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                     kind = "class" if isinstance(node, ast.ClassDef) else "def"
@@ -624,8 +712,14 @@ def workspace_outline(rel_path: str) -> str:
             for idx, line in enumerate(lines, start=1):
                 if pat.search(line):
                     out.append(f"L{idx}: {line.strip()[:100]}")
+        res = "\n".join(out[:200])
+        with _OUTLINE_CACHE_LOCK:
+            _OUTLINE_CACHE[ckey] = res
+            _OUTLINE_CACHE.move_to_end(ckey)
+            while len(_OUTLINE_CACHE) > _OUTLINE_CACHE_MAX:
+                _OUTLINE_CACHE.popitem(last=False)
         _audit("workspace_outline", rel_path)
-        return "\n".join(out[:200])
+        return res
     except Exception as e:
         return f"Outline error: {e}"
 
@@ -677,35 +771,129 @@ def workspace_read(rel_path: str, start_line: int = 1, end_line: int = 300) -> s
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def workspace_search(pattern: str, rel_dir: str = ".") -> str:
-    """在 /workspace 工作区内使用 ripgrep 搜索代码或文本（自动排除密钥目录与缓存）。"""
+def workspace_read_batch(
+    items: Optional[List[Dict[str, Any]]] = None,
+    paths: Optional[List[str]] = None,
+    default_start_line: int = 1,
+    default_end_line: int = 120,
+) -> str:
+    """
+    单次 JSON-RPC 往返批量读取多个 /workspace 文件片段（大幅降低公网 RTT，禁止读取密钥目录）：
+    - 可传 paths=["a.py", "b.py"]
+    - 或传 items=[{"rel_path": "a.py", "start_line": 1, "end_line": 80}]
+    单次最多 12 个文件，总输出限制在 30,000 字符内。
+    """
+    targets: List[Dict[str, Any]] = []
+    if items:
+        targets.extend(items[:12])
+    elif paths:
+        for p in paths[:12]:
+            targets.append({"rel_path": p, "start_line": default_start_line, "end_line": default_end_line})
+    else:
+        return "Error: provide either 'items' or 'paths'."
+
+    out_parts: List[str] = []
+    total_chars = 0
+    budget = 30000
+    for it in targets:
+        rp = str(it.get("rel_path") or it.get("path") or "").strip()
+        if not rp:
+            continue
+        s_line = int(it.get("start_line", default_start_line))
+        e_line = int(it.get("end_line", default_end_line))
+        res = workspace_read(rp, start_line=s_line, end_line=e_line)
+        block = f"===== {rp} =====\n{res}"
+        if total_chars + len(block) > budget and out_parts:
+            out_parts.append(f"... (batch truncated at {budget} chars budget)")
+            break
+        out_parts.append(block[:budget - total_chars])
+        total_chars += len(out_parts[-1])
+
+    _audit("workspace_read_batch", f"count={len(targets)}, chars={total_chars}")
+    return "\n\n".join(out_parts)
+
+
+def _workspace_search_single(pat: str, target: Path) -> Tuple[List[str], bool]:
+    cmd = [
+        "rg", "-n", "--threads", "4", "--max-count", "40", "--max-filesize", "5M",
+        "--glob", "!**/tokens/**", "--glob", "!**/.git-credentials",
+        "--glob", "!**/.venv/**", "--glob", "!**/node_modules/**",
+        "--glob", "!**/.git/**", "--glob", "!**/__pycache__/**",
+        "--glob", "!**/.mcp_tasks/**", "--glob", "!**/.mcp_transfer_tmp/**",
+        "--glob", "!**/.mcp_checkpoints/**",
+        "--glob", "!*.7z", "--glob", "!*.zip", "--glob", "!*.png", "--glob", "!*.jpg",
+        "--glob", "!*.mp4", "--glob", "!*.db", "--glob", "!*.sqlite*", "--glob", "!*.pyc",
+        pat, str(target),
+    ]
+    timed_out = False
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        stdout = res.stdout or ""
+    except subprocess.TimeoutExpired as te:
+        timed_out = True
+        stdout = (te.stdout or b"").decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else (te.stdout or "")
+    lines = [ln[:240] for ln in stdout.strip().splitlines()]
+    return lines, timed_out
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+def workspace_search(pattern: str = "", rel_dir: str = ".", queries: Optional[List[str]] = None) -> str:
+    """Search /workspace via ripgrep (supports single pattern or parallel queries[] up to 6)."""
+    q_list: List[str] = []
+    if queries:
+        for item in queries[:6]:
+            s = str(item or "").strip()
+            if s and s not in q_list:
+                q_list.append(s)
+    if not q_list:
+        p_clean = (pattern or "").strip()
+        if p_clean:
+            q_list.append(p_clean)
+    if not q_list:
+        return "Error: provide 'pattern' or 'queries'."
+
     try:
         target = _safe_workspace_path(rel_dir, allow_protected=True)
-        res = subprocess.run(
-            [
-                "rg", "-n", "--max-count", "50", "--max-filesize", "2M",
-                "--glob", "!**/tokens/**", "--glob", "!**/.git-credentials",
-                "--glob", "!**/.venv/**", "--glob", "!**/node_modules/**",
-                pattern, str(target),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        out = res.stdout.strip()
-        if not out:
-            return "(no matches)"
-        _audit("workspace_search", f"pattern={pattern}, dir={rel_dir}")
-        return out[:12000]
+        if len(q_list) == 1:
+            lines, timed_out = _workspace_search_single(q_list[0], target)
+            _audit("workspace_search", f"pattern={q_list[0][:60]} dir={rel_dir}")
+            if not lines:
+                if timed_out:
+                    return f"Search timed out in '{rel_dir}'; narrow down 'rel_dir'."
+                return "No matches found"
+            out_lines = lines[:120]
+            if timed_out:
+                out_lines.append("... (partial results: ripgrep timed out; narrow down 'rel_dir')")
+            return "\n".join(out_lines)[:8000]
+
+        with ThreadPoolExecutor(max_workers=min(4, len(q_list))) as pool:
+            res_list = list(pool.map(lambda q: _workspace_search_single(q, target), q_list))
+
+        per_q_cap = max(12, 120 // len(q_list))
+        blocks: List[str] = []
+        for q, (lines, timed_out) in zip(q_list, res_list):
+            head = f"=== Query: {q} ({len(lines)} hits) ==="
+            if not lines:
+                blocks.append(f"{head}\n(no matches{' - timed out' if timed_out else ''})")
+            else:
+                body = "\n".join(lines[:per_q_cap])
+                if timed_out:
+                    body += "\n... (partial: timed out)"
+                blocks.append(f"{head}\n{body}")
+        _audit("workspace_search", f"batch={len(q_list)} dir={rel_dir}")
+        out = "\n\n".join(blocks)
+        return out[:8000] + ("\n... (truncated at 8000 chars)" if len(out) > 8000 else "")
     except Exception as e:
         return f"Search error: {e}"
 
 
 @mcp.tool()
 def workspace_write(rel_path: str, content: str) -> str:
-    """在 /workspace 内创建或覆盖写入文件（禁止修改 MCP 核心文件与密钥文件）。"""
+    """Write or overwrite a file in /workspace (auto-snapshots existing file to .mcp_checkpoints)."""
     try:
         target = _safe_workspace_path(rel_path, allow_protected=False)
+        if target.exists() and target.is_file():
+            _save_checkpoint(target, "write")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         _audit("workspace_write", f"{rel_path} ({len(content)} chars)")
@@ -726,18 +914,18 @@ def workspace_multi_edit(
     edits: List[Dict[str, str]],
     verify_cmd: str = "",
     verify_cwd: str = ".",
+    rollback_on_verify_fail: bool = True,
 ) -> str:
     """
-    原子批量修改同一文件的多处唯一文本块（edits=[{"old_text":..., "new_text":...}]），全部匹配才写入；
-    可选传入 verify_cmd 在写入后同一轮内直接执行语法/单测校验，大幅减少公网往返。
+    Atomic multi-hunk edit with auto-checkpoint; optionally runs verify_cmd and auto-rolls back on failure.
     """
+    if not edits:
+        return "Error: edits list cannot be empty"
     try:
         target = _safe_workspace_path(rel_path, allow_protected=False)
         if not target.is_file():
             return "File not found"
-        if not edits:
-            return "Error: edits list is empty"
-        content = target.read_text(encoding="utf-8")
+        content = target.read_text(encoding="utf-8", errors="replace")
         updated = content
         for idx, item in enumerate(edits, start=1):
             old_t = item.get("old_text", "")
@@ -750,12 +938,40 @@ def workspace_multi_edit(
             if cnt > 1:
                 return f"Aborted (no changes written): edit #{idx} matched {cnt} times"
             updated = updated.replace(old_t, new_t, 1)
+
+        ckpt = _save_checkpoint(target, "edit")
         target.write_text(updated, encoding="utf-8")
         _audit("workspace_multi_edit", f"{rel_path} ({len(edits)} hunks)")
         msg = f"Successfully applied {len(edits)} edit(s) to {rel_path}"
-        if verify_cmd.strip():
-            v_res = _launch_process_with_wait(verify_cmd, verify_cwd, wait_sec=15, use_proxy=True)
-            msg += f"\n--- VERIFY ({verify_cmd}) ---\n{v_res}"
+        if ckpt:
+            msg += f" (checkpoint: {ckpt.name})"
+
+        v_cmd = verify_cmd.strip()
+        if v_cmd:
+            err = _validate_sandbox_cmd(v_cmd)
+            if err:
+                return f"{msg}\n--- VERIFY BLOCKED ---\n{err}"
+            v_dir = _safe_workspace_path(verify_cwd, allow_protected=True)
+            if not v_dir.is_dir():
+                return f"{msg}\n--- VERIFY ERROR ---\nInvalid verify_cwd: {verify_cwd}"
+            try:
+                vr = subprocess.run(
+                    ["/bin/sh", "-c", v_cmd],
+                    cwd=str(v_dir),
+                    env=_sandbox_env(use_proxy=True),
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                v_out = ((vr.stdout or "") + "\n" + (vr.stderr or "")).strip()[-6000:]
+                if vr.returncode != 0 and rollback_on_verify_fail and ckpt is not None:
+                    restored = _restore_checkpoint(ckpt, target)
+                    rb_note = f"[AUTO-ROLLED BACK {rel_path} to {ckpt.name}]" if restored else "[ROLLBACK FAILED]"
+                    return f"{msg}\n{rb_note}\n--- VERIFY FAILED (rc={vr.returncode}) ---\n{v_out}"
+                msg += f"\n--- VERIFY (rc={vr.returncode}) ---\n{v_out}"
+            except subprocess.TimeoutExpired as te:
+                t_out = ((te.stdout or b"").decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else (te.stdout or ""))[-3000:]
+                msg += f"\n--- VERIFY TIMED OUT (>20s) ---\n{t_out}"
         return msg
     except Exception as e:
         return f"Error: {e}"
@@ -763,21 +979,71 @@ def workspace_multi_edit(
 
 @mcp.tool()
 def workspace_delete(rel_path: str) -> str:
-    """删除 /workspace 内的文件或子目录（禁止删除受保护核心文件、密钥目录或根目录）。"""
+    """删除 /workspace 内的文件或子目录（删前自动备份至 .mcp_checkpoints，禁止删除保护路径）。"""
     try:
         target = _safe_workspace_path(rel_path, allow_protected=False)
         if target == WORKSPACE_DIR:
             return "Denied: cannot delete /workspace root"
         if not target.exists():
             return "Path not found"
+        ckpt = _save_checkpoint(target, "delete")
         if target.is_dir():
-            shutil.rmtree(target)
+            shutil.rmtree(target, onerror=_handle_readonly_remove)
         else:
             target.unlink()
         _audit("workspace_delete", rel_path)
-        return f"Deleted {rel_path}"
+        return f"Deleted: {rel_path}" + (f" (checkpoint: {ckpt.name})" if ckpt else "")
     except Exception as e:
         return f"Error: {e}"
+
+
+@mcp.tool()
+def workspace_fs(action: str, src: str, dst: str = "", overwrite: bool = False) -> str:
+    """Controlled file management in /workspace: action in 'mkdir'|'move'|'copy'|'delete' (auto-checkpoints)."""
+    act = (action or "").strip().lower()
+    if act not in ("mkdir", "move", "copy", "delete"):
+        return "Error: action must be 'mkdir', 'move', 'copy', or 'delete'."
+    try:
+        src_p = _safe_workspace_path(src, allow_protected=False)
+        if act == "mkdir":
+            src_p.mkdir(parents=True, exist_ok=True)
+            _audit("workspace_fs", f"mkdir {src}")
+            return f"Created directory: {src}"
+
+        if act == "delete":
+            return workspace_delete(src)
+
+        if not src_p.exists():
+            return f"Source not found: {src}"
+        if not (dst or "").strip():
+            return f"Error: 'dst' is required for '{act}'."
+        dst_p = _safe_workspace_path(dst, allow_protected=False)
+        if dst_p == WORKSPACE_DIR:
+            return "Denied: cannot overwrite /workspace root"
+
+        if dst_p.exists():
+            if not overwrite:
+                return f"Destination already exists: {dst} (set overwrite=True to replace)"
+            _save_checkpoint(dst_p, f"{act}_overwrite")
+            if dst_p.is_dir():
+                shutil.rmtree(dst_p, onerror=_handle_readonly_remove)
+            else:
+                dst_p.unlink()
+
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        if act == "move":
+            shutil.move(str(src_p), str(dst_p))
+            _audit("workspace_fs", f"move {src} -> {dst}")
+            return f"Moved '{src}' -> '{dst}'"
+        else:
+            if src_p.is_dir():
+                shutil.copytree(src_p, dst_p, symlinks=True)
+            else:
+                shutil.copy2(src_p, dst_p)
+            _audit("workspace_fs", f"copy {src} -> {dst}")
+            return f"Copied '{src}' -> '{dst}'"
+    except Exception as e:
+        return f"FS error: {e}"
 
 
 # ==================== 3. 自适应前后台沙箱执行器 ====================
@@ -971,26 +1237,115 @@ def manage_sandbox_container(
         return f"Docker API error: {e}"
 
 
+class _TextHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip = 0
+        self.parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg"):
+            self._skip += 1
+        elif t in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg") and self._skip > 0:
+            self._skip -= 1
+        elif t in ("p", "div", "h1", "h2", "h3", "h4", "h5", "h6"):
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip == 0 and data:
+            self.parts.append(data)
+
+
+def _html_to_clean_text(html_body: str) -> str:
+    parser = _TextHTMLParser()
+    parser.feed(html_body)
+    raw = "".join(parser.parts)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
+    cleaned = "\n".join(ln for ln in lines if ln)
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+def _is_blocked_ssrf_host(host: str) -> bool:
+    h = host.strip().lower()
+    if h in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal", "docker-proxy"):
+        return True
+    if SANDBOX_NAME_RE.match(h):
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+    except ValueError:
+        try:
+            for res in socket.getaddrinfo(h, None):
+                ip = ipaddress.ip_address(res[4][0])
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def probe_sandbox_http(container_name: str, port: int, path: str = "/") -> str:
-    """只读探测内网 sandbox_* 容器的 HTTP 接口健康状态，返回状态码、耗时与响应片段。"""
-    if not SANDBOX_NAME_RE.match(container_name):
-        return "Denied: container_name must start with 'sandbox_'"
-    if not (1 <= port <= 65535):
-        return "Invalid port"
-    if not path.startswith("/"):
-        path = "/" + path
-    url = f"http://{container_name}:{port}{path}"
+def probe_sandbox_http(
+    container_name: str = "",
+    port: int = 0,
+    path: str = "/",
+    url: str = "",
+    method: str = "GET",
+    strip_html: bool = True,
+    max_chars: int = 6000,
+) -> str:
+    """Read-only HTTP probe for sandbox_* containers OR external GET/HEAD URL fetch (SSRF-safe, HTML->text)."""
+    m = (method or "GET").strip().upper()
+    if m not in ("GET", "HEAD"):
+        return "Denied: only GET and HEAD are allowed."
+    cap = max(500, min(int(max_chars), 12000))
+
+    raw_url = (url or "").strip()
+    use_proxy = False
+    if raw_url:
+        parsed = urllib.parse.urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return "Invalid url: must be http:// or https://"
+        if _is_blocked_ssrf_host(parsed.hostname):
+            return f"Denied (SSRF guard): host '{parsed.hostname}' is blocked; use container_name='sandbox_*' for sandbox services."
+        target_url = raw_url
+        use_proxy = not SANDBOX_NAME_RE.match(parsed.hostname)
+    else:
+        if not SANDBOX_NAME_RE.match(container_name):
+            return "Denied: container_name must start with 'sandbox_' (or provide url)"
+        if not (1 <= port <= 65535):
+            return "Invalid port"
+        if not path.startswith("/"):
+            path = "/" + path
+        target_url = f"http://{container_name}:{port}{path}"
+
     t0 = time.monotonic()
     try:
-        r = httpx.get(url, timeout=5.0, trust_env=False)
+        client_kwargs = {"timeout": 12.0, "trust_env": False, "follow_redirects": True}
+        if use_proxy:
+            client_kwargs["proxy"] = _proxy_url()
+        with httpx.Client(**client_kwargs) as client:
+            r = client.request(m, target_url)
         ms = int((time.monotonic() - t0) * 1000)
-        _audit("probe_sandbox_http", f"{url} -> {r.status_code} ({ms}ms)")
-        return f"URL: {url}\nStatus: {r.status_code}\nElapsed: {ms}ms\nBody[:500]:\n{r.text[:500]}"
+        ctype = r.headers.get("content-type", "")
+        if m == "HEAD":
+            body = "\n".join(f"{k}: {v}" for k, v in list(r.headers.items())[:25])
+        else:
+            raw_txt = r.text
+            body = _html_to_clean_text(raw_txt) if (strip_html and "html" in ctype.lower()) else raw_txt
+        _audit("probe_sandbox_http", f"{m} {target_url[:100]} -> {r.status_code} ({ms}ms)")
+        return f"URL: {target_url}\nStatus: {r.status_code} ({ms}ms) | Type: {ctype[:60]}\nBody:\n{body[:cap]}"
     except Exception as e:
         ms = int((time.monotonic() - t0) * 1000)
-        _audit("probe_sandbox_http_err", f"{url} -> {e}")
-        return f"URL: {url}\nError ({ms}ms): {e}"
+        _audit("probe_sandbox_http_err", f"{target_url[:100]} -> {e}")
+        return f"URL: {target_url}\nError ({ms}ms): {e}"
 
 
 # ==================== 5. 受控代理测速与节点切换 ====================
@@ -1080,14 +1435,17 @@ def _sanitize_gh(text: str, token: str) -> str:
     return text.replace(token, "[REDACTED]")
 
 
-def _resolve_github_repo(repo: str, project_dir: str, auth_user: str) -> tuple[str, str]:
+def _resolve_github_repo(repo: str, project_dir: str, auth_user: str, remote: str = "origin") -> tuple[str, str]:
     raw_repo = (repo or "").strip()
+    remote_clean = (remote or "origin").strip()
+    if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", remote_clean):
+        raise ValueError(f"Invalid git remote name: {remote}")
     if not raw_repo and project_dir:
         proj_path = _safe_workspace_path(project_dir)
         if not proj_path.is_dir():
             raise ValueError(f"project_dir is not a directory: {project_dir}")
         res = subprocess.run(
-            ["git", "-C", str(proj_path), "remote", "get-url", "origin"],
+            ["git", "-C", str(proj_path), "remote", "get-url", remote_clean],
             capture_output=True,
             text=True,
             timeout=5,
@@ -1346,6 +1704,437 @@ def github_release_upload_asset(
         )
     except Exception as e:
         return _sanitize_gh(f"Error uploading asset: {e}", token)
+
+
+_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,119}$")
+_SENSITIVE_GIT_FILE_PATTERNS = (
+    ".git-credentials",
+    ".mcp_tasks",
+    "mcp_audit.log",
+    "data/tokens",
+    "local_config.json",
+)
+
+
+def _is_sensitive_git_file(rel_posix: str) -> bool:
+    norm = rel_posix.strip("/")
+    low = norm.lower()
+    base = Path(norm).name.lower()
+    if base == ".env" or base.startswith(".env."):
+        return True
+    if base.endswith((".pem", ".key", ".p12", ".pfx")):
+        return True
+    return any(p in low for p in _SENSITIVE_GIT_FILE_PATTERNS)
+
+
+@mcp.tool()
+def workspace_git(
+    project_dir: str,
+    action: str = "status",
+    files: Optional[List[str]] = None,
+    message: str = "",
+    ref: str = "",
+    path: str = "",
+    branch: str = "",
+    staged: bool = False,
+    limit: int = 20,
+    remote: str = "origin",
+) -> str:
+    """
+    Antigravity-grade controlled Git tool (no shell escaping, token-redacted):
+    - Read-only: status, diff, log, show, blame, branch_list, tag_list, stash_list, remote_list
+    - Local/sync: stage, unstage, commit (stdin -F -), restore (auto-checkpoint), switch, branch_create, stash_push, stash_pop, stash_apply, fetch, pull
+    (Use github_repo_create / github_repo_publish for repo creation & push).
+    """
+    act = (action or "status").strip().lower()
+    valid_acts = {
+        "status", "diff", "log", "show", "blame", "branch_list", "tag_list", "stash_list", "remote_list",
+        "stage", "unstage", "commit", "restore", "switch", "branch_create",
+        "stash_push", "stash_pop", "stash_apply", "fetch", "pull",
+    }
+    if act not in valid_acts:
+        return f"Error: unsupported action '{act}'. Valid: {sorted(valid_acts)}"
+
+    token = ""
+    try:
+        try:
+            auth_user, token = _get_github_auth()
+        except Exception:
+            auth_user, token = "fnos-user", ""
+
+        proj_path = _safe_workspace_path(project_dir)
+        if not (proj_path / ".git").exists():
+            return f"Error: '{project_dir}' is not a git repository."
+
+        env = _sandbox_env(use_proxy=True)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+
+        def _run_git(args: List[str], stdin_text: Optional[str] = None, timeout: float = 25.0) -> subprocess.CompletedProcess:
+            cmd = [
+                "git", "-C", str(proj_path),
+                "-c", "safe.directory=*",
+                "-c", "http.version=HTTP/1.1",
+                "-c", f"credential.helper=store --file={WORKSPACE_DIR / '.git-credentials'}",
+            ] + args
+            return subprocess.run(cmd, env=env, input=stdin_text, capture_output=True, text=True, timeout=timeout)
+
+        def _clean_rel(raw_f: str) -> str:
+            rel_f = str(raw_f or "").strip().lstrip("/")
+            tf = (proj_path / rel_f).resolve()
+            if tf != proj_path and proj_path not in tf.parents:
+                raise ValueError(f"Path '{raw_f}' escapes project_dir")
+            return tf.relative_to(proj_path).as_posix()
+
+        def _identity_args() -> List[str]:
+            r_un = _run_git(["config", "--get", "user.name"], timeout=5.0)
+            r_ue = _run_git(["config", "--get", "user.email"], timeout=5.0)
+            u_name = r_un.stdout.strip() if r_un.returncode == 0 and r_un.stdout.strip() else auth_user
+            u_email = r_ue.stdout.strip() if r_ue.returncode == 0 and r_ue.stdout.strip() else f"{auth_user}@users.noreply.github.com"
+            return ["-c", f"user.name={u_name}", "-c", f"user.email={u_email}"]
+
+        lim = max(1, min(int(limit), 100))
+
+        # --- Read-only actions ---
+        if act == "status":
+            r = _run_git(["status", "-sb"])
+        elif act == "diff":
+            args = ["diff"]
+            if staged:
+                args.append("--cached")
+            if ref.strip():
+                args.append(ref.strip())
+            if path.strip():
+                args.extend(["--", _clean_rel(path)])
+            r = _run_git(args)
+        elif act == "log":
+            args = ["log", f"-n{lim}", "--oneline", "--decorate"]
+            if path.strip():
+                args.extend(["--", _clean_rel(path)])
+            r = _run_git(args)
+        elif act == "show":
+            args = ["show", "--stat", ref.strip() or "HEAD"]
+            if path.strip():
+                args.extend(["--", _clean_rel(path)])
+            r = _run_git(args)
+        elif act == "blame":
+            if not path.strip():
+                return "Error: 'path' is required for blame."
+            rel_p = _clean_rel(path)
+            r = _run_git(["blame", "-L", f"1,{lim}", rel_p])
+        elif act == "branch_list":
+            r = _run_git(["branch", "-a", "-vv"])
+        elif act == "tag_list":
+            r = _run_git(["tag", "--sort=-v:refname"])
+        elif act == "stash_list":
+            r = _run_git(["stash", "list"])
+        elif act == "remote_list":
+            r = _run_git(["remote", "-v"])
+
+        # --- Local & sync actions ---
+        elif act == "stage":
+            clean_files = [_clean_rel(f) for f in (files or []) if str(f or "").strip()]
+            if not clean_files:
+                return "Error: provide explicit 'files' list to stage."
+            for rf in clean_files:
+                if _is_sensitive_git_file(rf):
+                    return f"Denied: refusing to stage sensitive file '{rf}'."
+            r = _run_git(["add", "--"] + clean_files)
+        elif act == "unstage":
+            clean_files = [_clean_rel(f) for f in (files or []) if str(f or "").strip()]
+            args = ["reset", "HEAD", "--"] + clean_files if clean_files else ["reset", "HEAD"]
+            r = _run_git(args)
+        elif act == "commit":
+            msg = (message or "").strip()
+            if not msg:
+                return "Error: 'message' is required for commit."
+            r = _run_git(_identity_args() + ["commit", "-F", "-"], stdin_text=msg)
+        elif act == "restore":
+            clean_files = [_clean_rel(f) for f in (files or []) if str(f or "").strip()]
+            if not clean_files:
+                return "Error: provide explicit 'files' list to restore."
+            for rf in clean_files:
+                fp = (proj_path / rf).resolve()
+                if fp.exists():
+                    _save_checkpoint(fp, "git_restore")
+            args = ["restore"]
+            if staged:
+                args.append("--staged")
+            args.extend(["--"] + clean_files)
+            r = _run_git(args)
+        elif act == "switch":
+            br = (branch or ref).strip()
+            if not br or not _GIT_REF_RE.match(br):
+                return f"Error: invalid branch '{br}'."
+            r = _run_git(["switch", br])
+        elif act == "branch_create":
+            br = (branch or ref).strip()
+            if not br or not _GIT_REF_RE.match(br):
+                return f"Error: invalid branch '{br}'."
+            r = _run_git(["switch", "-c", br])
+        elif act == "stash_push":
+            args = ["stash", "push"]
+            if message.strip():
+                args.extend(["-m", message.strip()])
+            r = _run_git(args)
+        elif act == "stash_pop":
+            r = _run_git(["stash", "pop"])
+        elif act == "stash_apply":
+            r = _run_git(["stash", "apply"])
+        elif act == "fetch":
+            rem = (remote or "origin").strip()
+            r = _run_git(["fetch", rem], timeout=45.0)
+        elif act == "pull":
+            rem = (remote or "origin").strip()
+            args = ["pull", "--ff-only", rem]
+            if branch.strip():
+                args.append(branch.strip())
+            r = _run_git(args, timeout=45.0)
+
+        out = _sanitize_gh(((r.stdout or "") + "\n" + (r.stderr or "")).strip(), token)
+        _audit("workspace_git", f"dir={project_dir}, action={act}, rc={r.returncode}")
+        if r.returncode != 0:
+            return f"git {act} failed (rc={r.returncode}):\n{out[:6000]}"
+        return (out or f"git {act} OK.")[:8000]
+    except Exception as e:
+        return _sanitize_gh(f"Git error: {e}", token)
+
+
+@mcp.tool()
+def github_repo_create(
+    name: str = "",
+    project_dir: str = "",
+    description: str = "",
+    private: bool = True,
+    bind_remote: bool = True,
+    remote: str = "origin",
+    auto_init: bool = False,
+) -> str:
+    """
+    Create a new GitHub repository under the authenticated owner account (defaults to private=True)
+    and optionally initialize/bind the git remote for a project under /workspace (token-redacted).
+    """
+    token = ""
+    try:
+        auth_user, token = _get_github_auth()
+        proj_path: Optional[Path] = None
+        if project_dir and project_dir.strip():
+            proj_path = _safe_workspace_path(project_dir)
+            if not proj_path.is_dir():
+                return f"Error: project_dir is not a directory: {project_dir}"
+
+        repo_name = (name or "").strip()
+        if not repo_name and proj_path is not None:
+            repo_name = proj_path.name
+        if not repo_name:
+            return "Error: provide 'name' or 'project_dir'."
+        if "/" in repo_name:
+            parts = repo_name.strip("/").split("/")
+            if len(parts) != 2 or parts[0].lower() != auth_user.lower():
+                return f"Access denied: can only create repositories under '{auth_user}' (got '{repo_name}')."
+            repo_name = parts[1]
+        repo_name = repo_name.removesuffix(".git")
+        if not _GH_PART_RE.match(repo_name):
+            return f"Error: invalid repository name '{repo_name}'."
+
+        remote_clean = (remote or "origin").strip()
+        if not re.match(r"^[A-Za-z0-9_.-]{1,64}$", remote_clean):
+            return f"Error: invalid remote name '{remote}'."
+
+        # Check if repo already exists (idempotent)
+        r_chk = _github_request("GET", f"https://api.github.com/repos/{auth_user}/{repo_name}", token)
+        if r_chk.status_code == 200:
+            repo_data = r_chk.json()
+            status_line = f"Repository already exists: {repo_data.get('html_url')} (private={repo_data.get('private')})"
+        elif r_chk.status_code == 404:
+            payload = {
+                "name": repo_name,
+                "description": (description or "").strip(),
+                "private": bool(private),
+                "auto_init": bool(auto_init),
+            }
+            r_cre = _github_request("POST", "https://api.github.com/user/repos", token, timeout=30.0, json=payload)
+            if r_cre.status_code not in (200, 201):
+                return _sanitize_gh(f"GitHub repo creation failed ({r_cre.status_code}): {r_cre.text[:500]}", token)
+            repo_data = r_cre.json()
+            status_line = f"Created repository: {repo_data.get('html_url')} (private={repo_data.get('private')})"
+        else:
+            return _sanitize_gh(f"GitHub API error ({r_chk.status_code}): {r_chk.text[:500]}", token)
+
+        clone_url = f"https://github.com/{auth_user}/{repo_name}.git"
+        logs = [status_line, f"Remote URL: {clone_url}"]
+
+        if proj_path is not None and bind_remote:
+            if not (proj_path / ".git").exists():
+                r_init = subprocess.run(
+                    ["git", "-C", str(proj_path), "-c", "safe.directory=*", "init", "-b", "main"],
+                    capture_output=True, text=True, timeout=10.0,
+                )
+                if r_init.returncode != 0:
+                    return _sanitize_gh(f"{status_line}\ngit init failed: {r_init.stderr.strip()}", token)
+                logs.append("Initialized local git repo (branch=main).")
+
+            r_get = subprocess.run(
+                ["git", "-C", str(proj_path), "-c", "safe.directory=*", "remote", "get-url", remote_clean],
+                capture_output=True, text=True, timeout=5.0,
+            )
+            if r_get.returncode != 0:
+                r_add = subprocess.run(
+                    ["git", "-C", str(proj_path), "-c", "safe.directory=*", "remote", "add", remote_clean, clone_url],
+                    capture_output=True, text=True, timeout=5.0,
+                )
+                if r_add.returncode != 0:
+                    return _sanitize_gh(f"{status_line}\ngit remote add failed: {r_add.stderr.strip()}", token)
+                logs.append(f"Bound remote '{remote_clean}' -> {clone_url}")
+            else:
+                cur_url = r_get.stdout.strip()
+                logs.append(f"Remote '{remote_clean}' already set to: {cur_url}")
+
+        _audit("github_repo_create", f"repo={auth_user}/{repo_name}, private={private}, dir={project_dir or '-'}")
+        return "\n".join(logs)
+    except Exception as e:
+        return _sanitize_gh(f"Error creating repo: {e}", token)
+
+
+@mcp.tool()
+def github_repo_publish(
+    project_dir: str,
+    files: Optional[List[str]] = None,
+    commit_message: str = "",
+    branch: str = "",
+    tag: str = "",
+    tag_message: str = "",
+    push: bool = True,
+    remote: str = "origin",
+    author_name: str = "",
+    author_email: str = "",
+) -> str:
+    """
+    Safe controlled Git tool for owned GitHub repos under /workspace:
+    add explicit files -> commit -> optional annotated tag -> optional fast-forward push (owner-scoped, token-redacted, no force-push).
+    """
+    token = ""
+    try:
+        auth_user, token = _get_github_auth()
+        remote_clean = (remote or "origin").strip()
+        owner, name = _resolve_github_repo("", project_dir, auth_user, remote=remote_clean)
+
+        proj_path = _safe_workspace_path(project_dir)
+        if not (proj_path / ".git").exists():
+            return f"Error: '{project_dir}' is not a git repository."
+
+        env = _sandbox_env(use_proxy=True)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+
+        def _git(args: List[str], timeout: float = 30.0) -> subprocess.CompletedProcess:
+            cmd = [
+                "git",
+                "-C", str(proj_path),
+                "-c", "safe.directory=*",
+                "-c", "http.version=HTTP/1.1",
+                "-c", f"credential.helper=store --file={WORKSPACE_DIR / '.git-credentials'}",
+            ] + args
+            return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout)
+
+        # Target branch
+        target_branch = (branch or "").strip()
+        if not target_branch:
+            r_br = _git(["symbolic-ref", "--short", "-q", "HEAD"], timeout=10.0)
+            if r_br.returncode == 0 and r_br.stdout.strip():
+                target_branch = r_br.stdout.strip()
+            else:
+                r_br2 = _git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=10.0)
+                if r_br2.returncode != 0:
+                    return _sanitize_gh(f"Error detecting current branch: {r_br2.stderr.strip()}", token)
+                target_branch = r_br2.stdout.strip()
+        if target_branch == "HEAD" or not _GIT_REF_RE.match(target_branch) or ".." in target_branch:
+            return f"Error: invalid or detached branch '{target_branch}'; pass an explicit branch name."
+
+        # Target tag validation
+        tag_clean = (tag or "").strip()
+        if tag_clean:
+            if not _GIT_REF_RE.match(tag_clean) or ".." in tag_clean:
+                return f"Error: invalid tag name '{tag_clean}'."
+
+        logs: List[str] = [f"Repo: {owner}/{name} (dir={project_dir}, branch={target_branch})"]
+
+        # 1. Explicit file staging (never git add -A)
+        clean_files: List[str] = []
+        for raw_f in (files or []):
+            rel_f = str(raw_f or "").strip().lstrip("/")
+            if not rel_f:
+                continue
+            target_f = (proj_path / rel_f).resolve()
+            if target_f != proj_path and proj_path not in target_f.parents:
+                return f"Denied: file '{raw_f}' escapes project_dir '{project_dir}'."
+            rel_inside = target_f.relative_to(proj_path).as_posix()
+            if _is_sensitive_git_file(rel_inside):
+                return f"Denied: refusing to stage sensitive file '{rel_inside}'."
+            clean_files.append(rel_inside)
+
+        if clean_files:
+            r_add = _git(["add", "--"] + clean_files, timeout=20.0)
+            if r_add.returncode != 0:
+                return _sanitize_gh(f"git add failed: {r_add.stderr.strip()}", token)
+            logs.append(f"Staged {len(clean_files)} path(s).")
+
+        def _git_identity() -> tuple[str, str]:
+            u_name = (author_name or "").strip()
+            u_email = (author_email or "").strip()
+            if not u_name:
+                r_un = _git(["config", "--get", "user.name"], timeout=5.0)
+                u_name = r_un.stdout.strip() if r_un.returncode == 0 and r_un.stdout.strip() else auth_user
+            if not u_email:
+                r_ue = _git(["config", "--get", "user.email"], timeout=5.0)
+                u_email = r_ue.stdout.strip() if r_ue.returncode == 0 and r_ue.stdout.strip() else f"{auth_user}@users.noreply.github.com"
+            return u_name, u_email
+
+        # 2. Commit if commit_message provided and staged diff exists
+        msg_clean = (commit_message or "").strip()
+        if msg_clean:
+            r_diff = _git(["diff", "--cached", "--quiet"], timeout=10.0)
+            if r_diff.returncode == 0:
+                logs.append("Commit skipped: no staged changes.")
+            elif r_diff.returncode == 1:
+                u_name, u_email = _git_identity()
+                r_cmt = _git(["-c", f"user.name={u_name}", "-c", f"user.email={u_email}", "commit", "-m", msg_clean], timeout=20.0)
+                if r_cmt.returncode != 0:
+                    return _sanitize_gh(f"git commit failed: {(r_cmt.stderr or r_cmt.stdout).strip()}", token)
+                head_sha = _git(["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
+                logs.append(f"Committed {head_sha}: {msg_clean[:100]}")
+            else:
+                return _sanitize_gh(f"git diff check failed: {r_diff.stderr.strip()}", token)
+
+        # 3. Annotated tag
+        if tag_clean:
+            r_chk_tag = _git(["rev-parse", "-q", "--verify", f"refs/tags/{tag_clean}"], timeout=5.0)
+            if r_chk_tag.returncode == 0:
+                logs.append(f"Tag '{tag_clean}' already exists locally (reusing).")
+            else:
+                t_msg = (tag_message or "").strip() or tag_clean
+                u_name, u_email = _git_identity()
+                r_tag = _git(["-c", f"user.name={u_name}", "-c", f"user.email={u_email}", "tag", "-a", tag_clean, "-m", t_msg], timeout=10.0)
+                if r_tag.returncode != 0:
+                    return _sanitize_gh(f"git tag failed: {r_tag.stderr.strip()}", token)
+                logs.append(f"Created tag '{tag_clean}'.")
+
+        # 4. Fast-forward push to remote (never --force)
+        if push:
+            refs = [f"refs/heads/{target_branch}"]
+            if tag_clean:
+                refs.append(f"refs/tags/{tag_clean}")
+            r_push = _git(["push", remote_clean] + refs, timeout=60.0)
+            push_out = _sanitize_gh((r_push.stderr or r_push.stdout or "").strip(), token)
+            if r_push.returncode != 0:
+                return f"git push failed (rc={r_push.returncode}):\n{push_out}"
+            logs.append(f"Pushed {', '.join(refs)} to {remote_clean}:\n{push_out}")
+
+        _audit(
+            "github_repo_publish",
+            f"repo={owner}/{name}, branch={target_branch}, tag={tag_clean or '-'}, push={push}, files={len(clean_files)}",
+        )
+        return "\n".join(logs)
+    except Exception as e:
+        return _sanitize_gh(f"Publish error: {e}", token)
 
 
 
