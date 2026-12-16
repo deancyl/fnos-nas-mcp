@@ -243,6 +243,75 @@ def _restore_checkpoint(ckpt: Optional[Path], target: Path) -> bool:
     return False
 
 
+_SECRET_PATTERNS = [
+    (re.compile(r"\b(ghp_[A-Za-z0-9]{20,})\b"), "[REDACTED:ghp]"),
+    (re.compile(r"\b(github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED:github_pat]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9_-]{20,})\b"), "[REDACTED:api_key]"),
+    (re.compile(r"\b(AIza[0-9A-Za-z_-]{25,})\b"), "[REDACTED:google_key]"),
+    (re.compile(r"\b(AKIA[0-9A-Z]{16})\b"), "[REDACTED:aws_key]"),
+    (re.compile(r"(Bearer\s+)([A-Za-z0-9._\-]{24,})"), r"\1[REDACTED:bearer]"),
+]
+
+
+def _redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = text
+    try:
+        _, gh_tok = _get_github_auth()
+        if gh_tok and gh_tok in out:
+            out = out.replace(gh_tok, "[REDACTED:gh_token]")
+    except Exception:
+        pass
+    for pat, repl in _SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _contains_redacted_placeholder(text: str) -> bool:
+    return "[REDACTED" in (text or "")
+
+
+def _file_sha256_16(fp: Path) -> str:
+    try:
+        if not fp.is_file() or fp.stat().st_size > 20 * 1024 * 1024:
+            return ""
+        h = hashlib.sha256()
+        with fp.open("rb") as f:
+            while True:
+                buf = f.read(65536)
+                if not buf:
+                    break
+                h.update(buf)
+        return h.hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+def _check_cas_sha256(fp: Path, expected_sha256: str) -> Optional[str]:
+    exp = (expected_sha256 or "").strip().lower()
+    if not exp or not fp.exists():
+        return None
+    actual = _file_sha256_16(fp)
+    if not actual:
+        return None
+    if not (actual == exp[:16] or exp.startswith(actual)):
+        return f"Conflict: file changed on disk (expected={exp[:16]}, actual={actual}); re-read before editing."
+    return None
+
+
+def _detect_rule_files(dir_path: Path) -> List[str]:
+    hits: List[str] = []
+    for name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md", ".cursorrules"):
+        rp = dir_path / name
+        try:
+            if rp.is_file() and not rp.is_symlink():
+                hits.append(name)
+        except OSError:
+            pass
+    return hits
+
+
 def _sandbox_env(use_proxy: bool = True) -> Dict[str, str]:
     env = {
         "PATH": "/workspace/.venv/bin:/usr/local/bin:/usr/bin:/bin",
@@ -635,9 +704,9 @@ def read_system_log(source: str, lines: int = 50, keyword: str = "") -> str:
 # ==================== 2. 沙箱工作区文件、AST 大纲与原子多编辑工具 ====================
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-def workspace_list(rel_path: str = ".", depth: int = 1) -> str:
+def workspace_list(rel_path: str = ".", depth: int = 1, context_snapshot: bool = False) -> str:
     """
-    列出 /workspace 目录结构。depth=1 列当前层，depth=2~4 可展开项目目录树（自动跳过 .venv/node_modules/.git/tokens）。
+    List /workspace directory (depth 1-4). Auto-detects GEMINI.md/AGENTS.md; set context_snapshot=True for single-RTT cold-start brief.
     """
     try:
         target = _safe_workspace_path(rel_path, allow_protected=True)
@@ -668,8 +737,33 @@ def workspace_list(rel_path: str = ".", depth: int = 1) -> str:
                     return
 
         _walk(target, 1, "")
-        _audit("workspace_list", f"{rel_path} depth={depth}")
-        return "\n".join(out) if out else "(empty)"
+        rules = _detect_rule_files(target)
+        if not context_snapshot:
+            _audit("workspace_list", f"{rel_path} depth={depth}")
+            if rules:
+                out.insert(0, f"[Project Rules Detected] {', '.join(rules)} — read and follow before editing.")
+            return "\n".join(out) if out else "(empty)"
+
+        # Cold-start single-RTT snapshot <= 5000 chars
+        parts: List[str] = [f"=== Snapshot: {rel_path} ==="]
+        if rules:
+            parts.append(f"[Project Rules Detected] {', '.join(rules)}")
+            first_rule = target / rules[0]
+            try:
+                r_lines = first_rule.read_text(encoding="utf-8", errors="replace").splitlines()[:20]
+                parts.append(f"--- {rules[0]} (top 20 lines) ---\n" + "\n".join(ln[:140] for ln in r_lines))
+            except Exception:
+                pass
+        if (target / ".git").exists():
+            try:
+                gs = subprocess.run(["git", "-C", str(target), "-c", "safe.directory=*", "status", "-sb"], capture_output=True, text=True, timeout=5)
+                gl = subprocess.run(["git", "-C", str(target), "-c", "safe.directory=*", "log", "-n5", "--oneline"], capture_output=True, text=True, timeout=5)
+                parts.append("--- Git ---\n" + _redact_secrets((gs.stdout or "").strip()) + "\n" + _redact_secrets((gl.stdout or "").strip()))
+            except Exception:
+                pass
+        parts.append("--- Tree ---\n" + ("\n".join(out[:40]) if out else "(empty)"))
+        _audit("workspace_list", f"{rel_path} snapshot=True")
+        return "\n\n".join(parts)[:5000]
     except Exception as e:
         return f"Error: {e}"
 
@@ -763,9 +857,11 @@ def workspace_read(rel_path: str, start_line: int = 1, end_line: int = 300) -> s
             return f"File {rel_path} only has {last_line_no} lines (requested start_line={start_line})."
         size = target.stat().st_size
         total_desc = str(_count_lines_fast(target)) if size <= 20 * 1024 * 1024 else f"streamed ({size} bytes)"
-        out = "\n".join(selected)
+        sha16 = _file_sha256_16(target)
+        sha_tag = f" | sha256:{sha16}" if sha16 else ""
+        out = _redact_secrets("\n".join(selected))
         _audit("workspace_read", f"{rel_path}:{start_line}-{end_line}")
-        return f"Total lines: {total_desc}\n" + out[:65536]
+        return f"Total lines: {total_desc}{sha_tag}\n" + out[:65536]
     except Exception as e:
         return f"Error: {e}"
 
@@ -864,7 +960,7 @@ def workspace_search(pattern: str = "", rel_dir: str = ".", queries: Optional[Li
             out_lines = lines[:120]
             if timed_out:
                 out_lines.append("... (partial results: ripgrep timed out; narrow down 'rel_dir')")
-            return "\n".join(out_lines)[:8000]
+            return _redact_secrets("\n".join(out_lines))[:8000]
 
         with ThreadPoolExecutor(max_workers=min(4, len(q_list))) as pool:
             res_list = list(pool.map(lambda q: _workspace_search_single(q, target), q_list))
@@ -881,17 +977,22 @@ def workspace_search(pattern: str = "", rel_dir: str = ".", queries: Optional[Li
                     body += "\n... (partial: timed out)"
                 blocks.append(f"{head}\n{body}")
         _audit("workspace_search", f"batch={len(q_list)} dir={rel_dir}")
-        out = "\n\n".join(blocks)
+        out = _redact_secrets("\n\n".join(blocks))
         return out[:8000] + ("\n... (truncated at 8000 chars)" if len(out) > 8000 else "")
     except Exception as e:
         return f"Search error: {e}"
 
 
 @mcp.tool()
-def workspace_write(rel_path: str, content: str) -> str:
-    """Write or overwrite a file in /workspace (auto-snapshots existing file to .mcp_checkpoints)."""
+def workspace_write(rel_path: str, content: str, expected_sha256: str = "") -> str:
+    """Write or overwrite a file in /workspace (auto-checkpoint, optional expected_sha256 CAS, blocks [REDACTED writeback)."""
     try:
+        if _contains_redacted_placeholder(content):
+            return "Denied: refusing to write redacted placeholder back to file (REDACTED_PLACEHOLDER_WRITEBACK)."
         target = _safe_workspace_path(rel_path, allow_protected=False)
+        cas_err = _check_cas_sha256(target, expected_sha256)
+        if cas_err:
+            return cas_err
         if target.exists() and target.is_file():
             _save_checkpoint(target, "write")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -903,9 +1004,9 @@ def workspace_write(rel_path: str, content: str) -> str:
 
 
 @mcp.tool()
-def workspace_edit(rel_path: str, old_text: str, new_text: str) -> str:
-    """局部精准替换 /workspace 内文件中的唯一匹配文本块（单处修改）。"""
-    return workspace_multi_edit(rel_path, [{"old_text": old_text, "new_text": new_text}])
+def workspace_edit(rel_path: str, old_text: str, new_text: str, expected_sha256: str = "") -> str:
+    """局部精准替换 /workspace 内文件中的唯一匹配文本块（单处修改，支持 expected_sha256 并发校验）。"""
+    return workspace_multi_edit(rel_path, [{"old_text": old_text, "new_text": new_text}], expected_sha256=expected_sha256)
 
 
 @mcp.tool()
@@ -915,16 +1016,23 @@ def workspace_multi_edit(
     verify_cmd: str = "",
     verify_cwd: str = ".",
     rollback_on_verify_fail: bool = True,
+    expected_sha256: str = "",
 ) -> str:
     """
-    Atomic multi-hunk edit with auto-checkpoint; optionally runs verify_cmd and auto-rolls back on failure.
+    Atomic multi-hunk edit with auto-checkpoint, optional expected_sha256 CAS, and auto-rollback if verify_cmd fails.
     """
     if not edits:
         return "Error: edits list cannot be empty"
     try:
+        for idx, item in enumerate(edits, start=1):
+            if _contains_redacted_placeholder(item.get("new_text", "")):
+                return f"Denied at edit #{idx}: refusing to write redacted placeholder back to file (REDACTED_PLACEHOLDER_WRITEBACK)."
         target = _safe_workspace_path(rel_path, allow_protected=False)
         if not target.is_file():
             return "File not found"
+        cas_err = _check_cas_sha256(target, expected_sha256)
+        if cas_err:
+            return cas_err
         content = target.read_text(encoding="utf-8", errors="replace")
         updated = content
         for idx, item in enumerate(edits, start=1):
@@ -998,12 +1106,56 @@ def workspace_delete(rel_path: str) -> str:
 
 
 @mcp.tool()
-def workspace_fs(action: str, src: str, dst: str = "", overwrite: bool = False) -> str:
-    """Controlled file management in /workspace: action in 'mkdir'|'move'|'copy'|'delete' (auto-checkpoints)."""
+def workspace_fs(action: str, src: str = "", dst: str = "", overwrite: bool = False) -> str:
+    """Controlled file management & checkpoints in /workspace: action in 'mkdir'|'move'|'copy'|'delete'|'checkpoints'|'restore_checkpoint'."""
     act = (action or "").strip().lower()
-    if act not in ("mkdir", "move", "copy", "delete"):
-        return "Error: action must be 'mkdir', 'move', 'copy', or 'delete'."
+    if act not in ("mkdir", "move", "copy", "delete", "checkpoints", "restore_checkpoint"):
+        return "Error: action must be 'mkdir', 'move', 'copy', 'delete', 'checkpoints', or 'restore_checkpoint'."
     try:
+        if act == "checkpoints":
+            if not CHECKPOINTS_DIR.is_dir():
+                return "(no checkpoints)"
+            flt = (src or "").strip().lower()
+            entries = sorted(CHECKPOINTS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)
+            rows: List[str] = []
+            for e in entries:
+                if flt and flt not in e.name.lower():
+                    continue
+                kind = "DIR" if e.is_dir() else f"{e.stat().st_size}B"
+                rows.append(f"{e.name} ({kind})")
+                if len(rows) >= 20:
+                    break
+            return "\n".join(rows) if rows else "(no matching checkpoints)"
+
+        if act == "restore_checkpoint":
+            ckpt_q = (src or "").strip()
+            if not ckpt_q or not (dst or "").strip():
+                return "Error: 'src' (checkpoint name/prefix) and 'dst' (target rel_path) are required."
+            if not CHECKPOINTS_DIR.is_dir():
+                return "Error: no checkpoints directory."
+            matches = [e for e in CHECKPOINTS_DIR.iterdir() if e.name == ckpt_q or e.name.startswith(ckpt_q)]
+            if not matches:
+                return f"Checkpoint not found: {ckpt_q}"
+            if len(matches) > 1 and not any(e.name == ckpt_q for e in matches):
+                return f"Ambiguous checkpoint prefix '{ckpt_q}': {[e.name for e in matches[:5]]}"
+            ckpt_p = next((e for e in matches if e.name == ckpt_q), matches[0])
+            dst_p = _safe_workspace_path(dst, allow_protected=False)
+            if dst_p == WORKSPACE_DIR:
+                return "Denied: cannot restore over /workspace root"
+            if dst_p.exists():
+                _save_checkpoint(dst_p, "pre_restore")
+            if ckpt_p.is_dir():
+                if dst_p.exists():
+                    shutil.rmtree(dst_p, onerror=_handle_readonly_remove)
+                shutil.copytree(ckpt_p, dst_p, symlinks=True)
+            else:
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ckpt_p, dst_p)
+            _audit("workspace_fs", f"restore_checkpoint {ckpt_p.name} -> {dst}")
+            return f"Restored '{ckpt_p.name}' -> '{dst}'"
+
+        if not (src or "").strip():
+            return f"Error: 'src' is required for '{act}'."
         src_p = _safe_workspace_path(src, allow_protected=False)
         if act == "mkdir":
             src_p.mkdir(parents=True, exist_ok=True)

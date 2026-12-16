@@ -336,7 +336,17 @@ def kb_list(
         _audit("kb_list", f"subpath={subpath}, count={len(items)}")
         if not items:
             return f"Knowledge directory '{subpath}' is empty."
+        rule_hits = []
+        for rf in ("GEMINI.md", "AGENTS.md", "CLAUDE.md", ".cursorrules"):
+            rp = base / rf
+            try:
+                if rp.is_file() and not rp.is_symlink():
+                    rule_hits.append(rf)
+            except OSError:
+                pass
         lines = [x[2] for x in items[:limit]]
+        if rule_hits:
+            lines.insert(0, f"[Project Rules Detected] {', '.join(rule_hits)} — read and follow before editing.")
         if len(items) > limit:
             lines.append(f"... (+{len(items) - limit} more; pass limit or subpath)")
         out = "\n".join(lines)
