@@ -41,8 +41,8 @@ def _get_blender_version() -> str:
 
 
 def _safe_ws_path(rel_path: str) -> Path:
-    raw = (rel_path or "").strip().lstrip("/")
-    if not raw or ".." in Path(raw).parts:
+    raw = (rel_path or "").strip()
+    if not raw or raw.startswith("/") or raw.startswith("\\") or os.path.isabs(raw) or ".." in Path(raw).parts:
         raise ValueError(f"Invalid relative path: {rel_path}")
     for pref in SENSITIVE_PREFIXES:
         if raw == pref or raw.startswith(pref + "/"):
