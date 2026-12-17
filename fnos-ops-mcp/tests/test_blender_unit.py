@@ -23,14 +23,18 @@ def test_worker_asgi():
         worker.WORKSPACE_DIR = tmp_ws.resolve()
         worker.TMP_ROOT = worker.WORKSPACE_DIR / ".mcp_tasks" / "blender_tmp"
         worker._CACHED_VERSION = None
+        worker._CACHED_DEVICES = None
 
         client = TestClient(worker.app)
 
-        with patch.object(worker.subprocess, "run") as m_run:
+        with patch.object(worker.subprocess, "run") as m_run, \
+             patch.object(worker, "_run_blender_cmd") as m_cmd:
             m_run.return_value = types.SimpleNamespace(returncode=0, stdout="Blender 4.2.4\n", stderr="")
+            m_cmd.return_value = types.SimpleNamespace(returncode=0, stdout='__DEV__:["CUDA:NVIDIA RTX", "CPU:Intel"]\n', stderr="")
             r = client.get("/health")
             assert r.status_code == 200, r.text
             assert r.json()["blender"] == "Blender 4.2.4", r.json()
+            assert "CUDA:NVIDIA RTX" in r.json()["cycles_devices"], r.json()
         print("[PASS] W1. worker /health")
 
         for bad in ["../etc/passwd", "/etc/passwd", ".git-credentials", ".mcp_tasks/.transfer_secret", ".mcp_checkpoints/foo"]:

@@ -3116,6 +3116,7 @@ def blender_preview(
     model_path: str,
     views: str = "quad",
     engine: str = "WORKBENCH",
+    device: str = "AUTO",
     samples: int = 16,
     width: int = 640,
     height: int = 480,
@@ -3125,7 +3126,7 @@ def blender_preview(
     timeout_sec: int = 240,
 ) -> Any:
     """
-    一键渲染 3D 模型（.blend/.glb/.gltf/.obj/.fbx/.stl）预览图并内联返回 ImageContent 供视觉自检。views 支持 quad（四视图拼图）/front/side/top/persp/turntable（360度转台视频）；engine 支持 WORKBENCH（极速草模检查）或 CYCLES（CPU+降噪写实预览）。
+    一键渲染 3D 模型（.blend/.glb/.gltf/.obj/.fbx/.stl）预览图并内联返回 ImageContent 供视觉自检。views 支持 quad（四视图拼图）/front/side/top/persp/turntable（360度转台视频）；engine 支持 WORKBENCH 或 CYCLES（device="AUTO" 自动优先使用 OPTIX/CUDA GPU）。
     """
     try:
         mp = _safe_workspace_path(model_path.strip(), allow_protected=True, allow_sensitive=False)
@@ -3143,6 +3144,7 @@ def blender_preview(
                 "model_rel_path": _rel_ws(mp),
                 "views": views,
                 "engine": engine,
+                "device": device,
                 "samples": samples,
                 "width": width,
                 "height": height,

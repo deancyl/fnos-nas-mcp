@@ -24,20 +24,37 @@ SENSITIVE_PREFIXES = (
 )
 
 _CACHED_VERSION: Optional[str] = None
+_CACHED_DEVICES: Optional[List[str]] = None
 
 
-def _get_blender_version() -> str:
-    global _CACHED_VERSION
-    if _CACHED_VERSION:
-        return _CACHED_VERSION
-    try:
-        res = subprocess.run([BLENDER_BIN, "--version"], capture_output=True, text=True, timeout=15)
-        if res.returncode == 0 and res.stdout:
-            _CACHED_VERSION = res.stdout.splitlines()[0].strip()
-            return _CACHED_VERSION
-    except Exception as e:
-        return f"unknown ({e})"
-    return "unknown"
+def _get_blender_info() -> Dict[str, Any]:
+    global _CACHED_VERSION, _CACHED_DEVICES
+    if _CACHED_VERSION is None:
+        try:
+            res = subprocess.run([BLENDER_BIN, "--version"], capture_output=True, text=True, timeout=15)
+            _CACHED_VERSION = res.stdout.splitlines()[0].strip() if (res.returncode == 0 and res.stdout) else "unknown"
+        except Exception as e:
+            _CACHED_VERSION = f"unknown ({e})"
+    if _CACHED_DEVICES is None:
+        probe_expr = (
+            "import json, bpy; "
+            "p=bpy.context.preferences.addons['cycles'].preferences; "
+            "found=[]; "
+            "[ (setattr(p,'compute_device_type',t), p.get_devices(), "
+            "[found.append(f'{d.type}:{d.name}') for d in p.devices if d.type==t]) "
+            "for t in ('OPTIX','CUDA','CPU') ]; "
+            "print('__DEV__:' + json.dumps(found))"
+        )
+        try:
+            res = _run_blender_cmd(["--python-expr", probe_expr], timeout_sec=20)
+            devs: List[str] = []
+            for ln in (res.stdout or "").splitlines():
+                if ln.startswith("__DEV__:"):
+                    devs = json.loads(ln[len("__DEV__:") :])
+            _CACHED_DEVICES = devs or ["CPU"]
+        except Exception:
+            _CACHED_DEVICES = ["CPU"]
+    return {"blender": _CACHED_VERSION, "cycles_devices": _CACHED_DEVICES}
 
 
 def _safe_ws_path(rel_path: str) -> Path:
@@ -78,7 +95,8 @@ def _extract_meta(stdout: str) -> Dict[str, Any]:
 
 
 async def health(_request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok", "service": "fnos-blender-worker", "blender": _get_blender_version()})
+    info = _get_blender_info()
+    return JSONResponse({"status": "ok", "service": "fnos-blender-worker", **info})
 
 
 async def run_script(request: Request) -> JSONResponse:
@@ -191,6 +209,7 @@ async def preview_model(request: Request) -> JSONResponse:
     model_rel = (body.get("model_rel_path") or "").strip()
     views = (body.get("views") or "quad").strip().lower()
     engine = (body.get("engine") or "WORKBENCH").strip().upper()
+    device = (body.get("device") or "AUTO").strip().upper()
     samples = max(4, min(int(body.get("samples", 16)), 128))
     width = max(256, min(int(body.get("width", 640)), 1920))
     height = max(256, min(int(body.get("height", 480)), 1080))
@@ -227,6 +246,7 @@ MODEL_PATH = {repr(str(model_fp))}
 OUT_DIR = {repr(str(job_dir))}
 VIEWS = {repr(views)}
 ENGINE = {repr(engine)}
+DEVICE = {repr(device)}
 SAMPLES = {samples}
 WIDTH = {width}
 HEIGHT = {height}
@@ -275,7 +295,25 @@ scene.render.resolution_percentage = 100
 
 if ENGINE == "CYCLES":
     scene.render.engine = "CYCLES"
-    scene.cycles.device = "CPU"
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    active_dev = "CPU"
+    if DEVICE in ("AUTO", "GPU", "CUDA", "OPTIX"):
+        order = ("OPTIX", "CUDA") if DEVICE in ("AUTO", "GPU") else (DEVICE,)
+        for dtype in order:
+            try:
+                prefs.compute_device_type = dtype
+                prefs.get_devices()
+                gpus = [d for d in prefs.devices if d.type == dtype]
+                if gpus:
+                    for d in prefs.devices:
+                        d.use = (d.type == dtype)
+                    scene.cycles.device = "GPU"
+                    active_dev = dtype
+                    break
+            except Exception:
+                continue
+    if active_dev == "CPU":
+        scene.cycles.device = "CPU"
     scene.cycles.samples = SAMPLES
     scene.cycles.use_denoising = True
     # Ensure world ambient & 3-point lighting if scene has no lights

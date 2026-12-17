@@ -76,9 +76,12 @@ PUBLIC_RAG_URL=https://rag.example.com
 分别启动两个服务的 Compose 栈：
 
 ```bash
-# 启动 fnos-ops-mcp（含 docker-socket-proxy 与 fnos_ops_mcp）
+# 启动 fnos-ops-mcp（含 docker-socket-proxy、fnos_ops_mcp 与 fnos_blender_worker）
 cd fnos-ops-mcp
 docker compose --env-file ../.env up -d --build
+
+# 若 NAS 配有 NVIDIA GPU（已装 nvidia-container-toolkit）且需要 Cycles CUDA/OptiX 加速，请叠加 GPU 配置启动：
+# docker compose -f docker-compose.yml -f docker-compose.gpu.yml --env-file ../.env up -d --build
 
 # 启动 private-knowledge-mcp
 cd ../private-knowledge-mcp
