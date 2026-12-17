@@ -50,6 +50,7 @@
 * **单次 RTT 冷启动**：首次进入某个项目目录时，直接调用 `workspace_list(path="...", context_snapshot=True)`，一次往返即可获取项目规则摘要（`GEMINI.md` / `AGENTS.md`）、`git status/log` 与目录树（上限 5,000 字符）。
 * **并行搜索与 AST 大纲**：用 `workspace_search(queries=[...])` 一次性并发执行最多 6 条检索；超过 300 行的代码先调用 `workspace_outline` 查行号，再精准读取区间。
 * **安全多文件编辑与回滚**：修改多处代码优先用 `workspace_multi_edit(..., verify_cmd="...", rollback_on_verify_fail=True)`；一旦校验失败，服务端自动从 `.mcp_checkpoints/` 回滚。
+* **Blender 3D 建模与视觉闭环**：用 `blender_run` 执行 `bpy` 脚本生成/修改 `.blend`，再用 `blender_preview(views="quad", engine="WORKBENCH")` 秒级生成四视图拼图内联自检（或 `CYCLES` + `turntable` 转台视频），最后用 `blender_export` 一键导出 `GLB`/`FBX`/`OBJ`/`STL`。
 
 ### 针对 `PrivateKnowledge`
 * **禁止根目录深层盲扫**：`kb_list(depth=1)` 会自动折叠超大叶子目录（如包含 50+ 文件的导出数据目录），避免上下文瞬间爆炸。

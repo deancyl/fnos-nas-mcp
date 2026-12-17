@@ -4,6 +4,17 @@ All notable changes to **fnos-nas-mcp** (`fnos-ops-mcp` & `private-knowledge-mcp
 
 ---
 
+## [v0.4.0] - 2026-12-17
+
+### Headless Blender 4.2 Sidecar & 3D Visual Modeling Loop
+- **Isolated `blender-worker` Sidecar (`fnos-ops-mcp/blender-worker/`)**: Runs headless Blender `4.2.4` LTS + `xvfb`/`ffmpeg` in a dedicated `4G`-capped container sharing `/workspace` (`1000:1001`), keeping `fnos_ops_mcp` protected from rendering OOMs.
+- **3 New MCP Tools (`38 -> 41`)**:
+  - `blender_run`: Execute inline `bpy` code or workspace scripts with automatic `.mcp_checkpoints` snapshots and mesh/bbox telemetry.
+  - `blender_preview`: Auto-framed `quad` (4-view contact sheet), single-view, or `turntable` MP4 rendering via `WORKBENCH` / `CYCLES` (CPU + OIDN denoising), returning inline `ImageContent` for AI self-inspection.
+  - `blender_export`: One-click export to `GLB`, `GLTF`, `FBX`, `OBJ`, or `STL` with modifier application.
+
+---
+
 ## [v0.3.0] - 2026-12-16
 
 ### Antigravity-Parity Security, Concurrency & Token Efficiency

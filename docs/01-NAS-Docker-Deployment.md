@@ -91,9 +91,10 @@ docker compose --env-file ../.env up -d --build
 docker ps --filter "name=fnos_ops_mcp|gemini_docker_proxy|private_knowledge_mcp"
 ```
 
-正常情况下三个容器均应处于 `Up` 状态：
+正常情况下以下容器均应处于 `Up` 状态：
 * `gemini_docker_proxy`（限制 64MB 内存，仅开放安全的容器生命周期只读/启停接口，`EXEC=0`、`SECRETS=0`）
 * `fnos_ops_mcp`（监听 `127.0.0.1:8765 -> 8000`）
+* `fnos_blender_worker`（独立 Blender 4.2 Sidecar，限制 4GB 内存，仅内网 `8090` 端口互通，防渲染 OOM 拖垮主 MCP）
 * `private_knowledge_mcp`（监听 `127.0.0.1:8766 -> 8000`）
 
 ---
@@ -103,7 +104,7 @@ docker ps --filter "name=fnos_ops_mcp|gemini_docker_proxy|private_knowledge_mcp"
 启动完成后，务必运行仓库自带的冒烟测试，确认 Streamable HTTP、工具 Schema、检查点与知识库检索全部正常：
 
 ```bash
-# 验证 fnos-ops-mcp (预期 10/10 PASS, 38 tools)
+# 验证 fnos-ops-mcp (预期 11/11 PASS, 41 tools)
 docker cp fnos-ops-mcp/tests/test_mcp_smoke.py fnos_ops_mcp:/tmp/test_mcp_smoke.py
 docker exec -e PYTHONPATH=/app fnos_ops_mcp python3 /tmp/test_mcp_smoke.py
 

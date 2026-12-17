@@ -33,6 +33,7 @@ services:
     build: .
     environment:
       DOCKER_PROXY_URL: http://docker-proxy:2375
+      BLENDER_WORKER_URL: http://blender-worker:8090
       HOST_WORKSPACE_DIR: ${HOST_WORKSPACE_DIR:-/opt/fnos-nas-mcp/workspace}
       PUBLIC_BASE_URL: ${PUBLIC_MCP_URL:-https://mcp.example.com}
       TZ: Asia/Shanghai
@@ -56,6 +57,28 @@ services:
           memory: 256M
     depends_on:
       - docker-proxy
+    networks:
+      - mcp_internal
+    restart: unless-stopped
+
+  blender-worker:
+    container_name: fnos_blender_worker
+    build: ./blender-worker
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ${HOST_WORKSPACE_DIR:-./workspace}:/workspace:rw
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: '2.0'
+        reservations:
+          memory: 256M
     networks:
       - mcp_internal
     restart: unless-stopped

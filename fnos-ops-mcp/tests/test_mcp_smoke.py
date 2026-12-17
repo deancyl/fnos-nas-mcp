@@ -40,7 +40,9 @@ def main() -> int:
     tools = mcp_call("tools/list", {})["result"]["tools"]
     schema_chars = sum(len(json.dumps(t, ensure_ascii=False)) for t in tools)
     print(f"[PASS] 2. tools/list count={len(tools)}, schema_chars={schema_chars}")
-    assert len(tools) == 38
+    assert len(tools) == 41
+    tool_names = {t["name"] for t in tools}
+    assert {"blender_run", "blender_preview", "blender_export"}.issubset(tool_names)
 
     tmp_dir = "_smoke_gmcp_test"
     try:
@@ -97,6 +99,12 @@ def main() -> int:
         first_ckpt = ckpts.splitlines()[0].split(" (", 1)[0]
         assert "Restored" in call_tool("workspace_fs", {"action": "restore_checkpoint", "src": first_ckpt, "dst": sec_file})
         print("[PASS] 10. secret redaction, writeback guard, CAS sha256 & checkpoint restore")
+
+        b_err = call_tool("blender_run", {})
+        assert "either 'code' or 'script_path'" in b_err
+        b_missing = call_tool("blender_preview", {"model_path": f"{tmp_dir}/nonexistent.blend"})
+        assert "not found" in b_missing.lower()
+        print("[PASS] 11. blender tool schemas & input validation")
     finally:
         call_tool("workspace_fs", {"action": "delete", "src": tmp_dir})
     print("ALL_GMCP_SMOKE_TESTS_PASSED")

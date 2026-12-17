@@ -33,6 +33,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 WORKSPACE_DIR = Path("/workspace").resolve()
 TASKS_DIR = WORKSPACE_DIR / ".mcp_tasks"
 DOCKER_PROXY_URL = os.environ.get("DOCKER_PROXY_URL", "http://docker-proxy:2375")
+BLENDER_WORKER_URL = os.environ.get("BLENDER_WORKER_URL", "http://blender-worker:8090").rstrip("/")
 HOST_WORKSPACE_DIR = os.environ.get("HOST_WORKSPACE_DIR", "/path/to/workspace")
 
 PROTECTED_ROOT_FILES = {
@@ -105,7 +106,8 @@ FNOS_INSTRUCTIONS = (
     "3) Use workspace_fs for mkdir/move/copy/delete; "
     "4) Use workspace_git for status/diff/log/blame/commit/restore, github_repo_create to create repo, "
     "github_repo_publish to push (never shell git push), github_release_* for Releases; "
-    "5) Use probe_sandbox_http(url=...) for read-only HTTP/HTML fetch."
+    "5) Use probe_sandbox_http(url=...) for read-only HTTP/HTML fetch; "
+    "6) Use blender_run / blender_preview / blender_export for headless 3D modeling & visual check."
 )
 
 mcp = FastMCP(
@@ -3013,6 +3015,199 @@ def workspace_video_inspect(
         ]
     except Exception as e:
         return f"Video inspect error: {e}"
+
+
+def _post_blender_worker(endpoint: str, payload: Dict[str, Any], timeout_sec: float = 240.0) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    url = f"{BLENDER_WORKER_URL}{endpoint}"
+    try:
+        r = httpx.post(url, json=payload, timeout=timeout_sec)
+        try:
+            data = r.json()
+        except Exception:
+            data = {"ok": False, "error": r.text[:1000]}
+        if r.status_code >= 400 and not data.get("error"):
+            data["error"] = f"HTTP {r.status_code}: {r.text[:500]}"
+        return data, None
+    except httpx.ConnectError:
+        return None, (
+            f"Blender Sidecar worker unreachable at {BLENDER_WORKER_URL}. "
+            "Start it via: docker compose --env-file ../.env up -d blender-worker"
+        )
+    except Exception as e:
+        return None, f"Blender worker request error: {e}"
+
+
+@mcp.tool()
+def blender_run(
+    code: str = "",
+    script_path: str = "",
+    blend_file: str = "",
+    save_blend: str = "",
+    clean_scene: bool = True,
+    timeout_sec: int = 180,
+) -> str:
+    """
+    在独立 Blender Sidecar 容器中无头运行 bpy 建模脚本。支持直接传入 code 字符串或工作区 script_path；可选打开已有 blend_file 并保存至 save_blend（覆盖前自动生成 .mcp_checkpoints 快照），返回场景网格统计与执行日志。
+    """
+    if not code.strip() and not script_path.strip():
+        return "Error: either 'code' or 'script_path' must be provided."
+
+    temp_script_fp: Optional[Path] = None
+    try:
+        if script_path.strip():
+            sp = _safe_workspace_path(script_path.strip(), allow_protected=False, allow_sensitive=False)
+            if not sp.is_file():
+                return f"Script not found: {script_path}"
+            script_rel = _rel_ws(sp)
+        else:
+            TASKS_DIR.mkdir(parents=True, exist_ok=True)
+            temp_script_fp = TASKS_DIR / f"blender_job_{uuid.uuid4().hex[:8]}.py"
+            temp_script_fp.write_text(code, encoding="utf-8")
+            script_rel = _rel_ws(temp_script_fp)
+
+        blend_rel = ""
+        if blend_file.strip():
+            bp = _safe_workspace_path(blend_file.strip(), allow_protected=False, allow_sensitive=False)
+            if not bp.is_file():
+                return f"Blend file not found: {blend_file}"
+            blend_rel = _rel_ws(bp)
+
+        save_rel = ""
+        if save_blend.strip():
+            svp = _safe_workspace_path(save_blend.strip(), allow_protected=False, allow_sensitive=False)
+            if svp.exists():
+                _save_checkpoint(svp, "blender_run")
+            save_rel = _rel_ws(svp)
+
+        t = max(10, min(int(timeout_sec), 600))
+        data, err = _post_blender_worker(
+            "/run",
+            {
+                "script_rel_path": script_rel,
+                "blend_rel_path": blend_rel,
+                "save_blend_rel_path": save_rel,
+                "clean_scene": bool(clean_scene),
+                "timeout_sec": t,
+            },
+            timeout_sec=float(t + 15),
+        )
+        if err:
+            return err
+        assert data is not None
+        _audit("blender_run", f"script={script_rel}, ok={data.get('ok')}, save={save_rel}")
+        out = {
+            "ok": data.get("ok", False),
+            "meta": data.get("meta", {}),
+            "stdout": _redact_secrets((data.get("stdout") or "")[-2500:]),
+            "stderr": _redact_secrets((data.get("stderr") or "")[-1500:]),
+        }
+        if data.get("error"):
+            out["error"] = _redact_secrets(str(data["error"]))
+        return json.dumps(out, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return f"blender_run error: {e}"
+    finally:
+        if temp_script_fp and temp_script_fp.exists():
+            temp_script_fp.unlink(missing_ok=True)
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+def blender_preview(
+    model_path: str,
+    views: str = "quad",
+    engine: str = "WORKBENCH",
+    samples: int = 16,
+    width: int = 640,
+    height: int = 480,
+    output_path: str = "",
+    frames: int = 24,
+    fps: int = 12,
+    timeout_sec: int = 240,
+) -> Any:
+    """
+    一键渲染 3D 模型（.blend/.glb/.gltf/.obj/.fbx/.stl）预览图并内联返回 ImageContent 供视觉自检。views 支持 quad（四视图拼图）/front/side/top/persp/turntable（360度转台视频）；engine 支持 WORKBENCH（极速草模检查）或 CYCLES（CPU+降噪写实预览）。
+    """
+    try:
+        mp = _safe_workspace_path(model_path.strip(), allow_protected=True, allow_sensitive=False)
+        if not mp.is_file():
+            return f"Model file not found: {model_path}"
+        out_rel = ""
+        if output_path.strip():
+            op = _safe_workspace_path(output_path.strip(), allow_protected=False, allow_sensitive=False)
+            out_rel = _rel_ws(op)
+
+        t = max(15, min(int(timeout_sec), 600))
+        data, err = _post_blender_worker(
+            "/preview",
+            {
+                "model_rel_path": _rel_ws(mp),
+                "views": views,
+                "engine": engine,
+                "samples": samples,
+                "width": width,
+                "height": height,
+                "frames": frames,
+                "fps": fps,
+                "output_rel_path": out_rel,
+                "timeout_sec": t,
+            },
+            timeout_sec=float(t + 15),
+        )
+        if err:
+            return err
+        assert data is not None
+        if not data.get("ok") or not data.get("image_base64"):
+            return f"blender_preview failed: {data.get('error', 'unknown error')}"
+
+        img_bytes = base64.b64decode(data["image_base64"])
+        meta = data.get("meta", {})
+        _audit("blender_preview", f"model={_rel_ws(mp)}, views={views}, engine={engine}")
+        return [
+            json.dumps({"ok": True, "model": _rel_ws(mp), "meta": meta}, ensure_ascii=False, indent=2),
+            Image(data=img_bytes, format="jpeg"),
+        ]
+    except Exception as e:
+        return f"blender_preview error: {e}"
+
+
+@mcp.tool()
+def blender_export(
+    blend_file: str,
+    output_path: str,
+    fmt: str = "GLB",
+    apply_modifiers: bool = True,
+    timeout_sec: int = 180,
+) -> str:
+    """
+    将 .blend 场景导出为通用 3D 格式（GLB/GLTF/FBX/OBJ/STL），适配 Godot/Unity/Web Three.js 或 3D 打印；返回文件体积与网格统计，大文件可配合 create_transfer_url 下载。
+    """
+    try:
+        bp = _safe_workspace_path(blend_file.strip(), allow_protected=False, allow_sensitive=False)
+        if not bp.is_file():
+            return f"Blend file not found: {blend_file}"
+        op = _safe_workspace_path(output_path.strip(), allow_protected=False, allow_sensitive=False)
+        if op.exists():
+            _save_checkpoint(op, "blender_export")
+
+        t = max(15, min(int(timeout_sec), 600))
+        data, err = _post_blender_worker(
+            "/export",
+            {
+                "blend_rel_path": _rel_ws(bp),
+                "output_rel_path": _rel_ws(op),
+                "format": fmt,
+                "apply_modifiers": bool(apply_modifiers),
+                "timeout_sec": t,
+            },
+            timeout_sec=float(t + 15),
+        )
+        if err:
+            return err
+        assert data is not None
+        _audit("blender_export", f"src={_rel_ws(bp)}, dst={_rel_ws(op)}, fmt={fmt}, ok={data.get('ok')}")
+        return json.dumps(data, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return f"blender_export error: {e}"
 
 
 if __name__ == "__main__":

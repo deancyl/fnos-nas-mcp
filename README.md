@@ -6,7 +6,7 @@ Production-hardened **Streamable HTTP** MCP server suite for **fnOS / Linux NAS*
 
 | Service | Directory | Port | Tools | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **`fnos-t440p-ops`** | [`fnos-ops-mcp/`](./fnos-ops-mcp) | `127.0.0.1:8765` | **38** | NAS health & logs, Docker sandbox management (`docker-socket-proxy`), AST outline, parallel search, auto-checkpoint + rollback edits, controlled Git (`workspace_git` / `github_repo_*` / `github_release_*`), large-file Range/chunked HTTP transfer, video/image inspection |
+| **`fnos-t440p-ops`** | [`fnos-ops-mcp/`](./fnos-ops-mcp) | `127.0.0.1:8765` | **41** | NAS health & logs, Docker sandbox management (`docker-socket-proxy`), headless **Blender 4.2 Sidecar** 3D modeling/preview/export, AST outline, parallel search, auto-checkpoint + rollback edits, controlled Git (`workspace_git` / `github_repo_*` / `github_release_*`), large-file Range/chunked HTTP transfer, video/image inspection |
 | **`PrivateKnowledge`** | [`private-knowledge-mcp/`](./private-knowledge-mcp) | `127.0.0.1:8766` | **13** | Token-optimized private RAG & document server (Markdown/TXT/Code + PDF/DOCX/XLSX with LRU cache), live noisy-leaf directory folding, parallel batch search, signed 0-token HTTP Range & >100MB chunked transfer |
 
 ## Quick Deployment
