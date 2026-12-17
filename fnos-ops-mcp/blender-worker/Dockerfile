@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 ARG BLENDER_VERSION=4.2.4
 ARG BLENDER_MAJOR=4.2
@@ -34,7 +34,7 @@ RUN curl -fsSL "https://download.blender.org/release/Blender${BLENDER_MAJOR}/ble
     && rm -f /tmp/blender.tar.xz
 
 WORKDIR /app
-RUN pip install --no-cache-dir starlette uvicorn
+RUN uv pip install --system --no-cache starlette uvicorn
 
 COPY worker.py /app/worker.py
 
